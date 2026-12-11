@@ -6,6 +6,7 @@ import torch
 from sklearn.mixture import GaussianMixture as SklearnGaussianMixture  # type: ignore
 from tests._data.gmm import sample_gmm
 
+from torchgmm.base.data import PreparedData
 from torchgmm.bayes import GaussianMixture
 from torchgmm.bayes.core import CovarianceType
 
@@ -93,3 +94,89 @@ def test_fit_nll(
     sklearn_nll = gmm.fit(data.numpy()).score(data.numpy())
 
     assert math.isclose(ours_nll, -sklearn_nll, rel_tol=0.01, abs_tol=0.01)
+
+
+@pytest.mark.parametrize("covariance_type", ["spherical", "diag", "tied", "full"])
+def test_chunked_matches_full_batch(covariance_type: CovarianceType):
+    torch.manual_seed(0)
+    data, _ = sample_gmm(num_datapoints=1200, num_features=6, num_components=4, covariance_type=covariance_type)
+    init_means = data[:4].clone()
+
+    full = GaussianMixture(
+        4,
+        covariance_type=covariance_type,
+        init_means=init_means,
+        batch_size=None,
+        trainer_params={"accelerator": "cpu", "max_epochs": 15},
+    ).fit(data)
+    chunked = GaussianMixture(
+        4,
+        covariance_type=covariance_type,
+        init_means=init_means,
+        batch_size=256,
+        trainer_params={"accelerator": "cpu", "max_epochs": 15},
+    ).fit(data)
+
+    assert math.isclose(full.nll_, chunked.nll_, rel_tol=1e-4, abs_tol=1e-4)
+    assert torch.equal(full.predict(data), chunked.predict(data))
+
+
+@pytest.mark.parametrize("init_strategy", ["kmeans", "kmeans++", "random"])
+def test_init_strategies(init_strategy: str):
+    torch.manual_seed(0)
+    data, _ = sample_gmm(num_datapoints=800, num_features=5, num_components=4, covariance_type="diag")
+    estimator = GaussianMixture(
+        4,
+        covariance_type="diag",
+        init_strategy=init_strategy,  # type: ignore[arg-type]
+        trainer_params={"accelerator": "cpu", "max_epochs": 15},
+    ).fit(data)
+    assert math.isfinite(estimator.nll_)
+    assert estimator.predict(data).shape == (len(data),)
+
+
+def test_prepared_data_and_fit_predict(tmp_path):
+    torch.manual_seed(0)
+    data, _ = sample_gmm(num_datapoints=800, num_features=5, num_components=4, covariance_type="full")
+    prepared = PreparedData.from_array(data, torch.device("cpu"), torch.float32)
+
+    estimator = GaussianMixture(
+        4,
+        covariance_type="full",
+        trainer_params={"accelerator": "cpu", "max_epochs": 15},
+    )
+    labels = estimator.fit_predict(prepared)
+    assert torch.equal(labels, estimator.predict(prepared))
+    assert torch.equal(labels, estimator.predict(data))
+
+    estimator.save(tmp_path)
+    loaded = GaussianMixture.load(tmp_path)
+    assert torch.equal(loaded.predict(data), labels)
+    assert math.isclose(loaded.nll_, estimator.nll_)
+
+
+def test_float64_precision_check():
+    data = torch.randn(200, 4, dtype=torch.float64)
+    with pytest.raises(ValueError, match="float64"):
+        GaussianMixture(3, trainer_params={"accelerator": "cpu"}).fit(data)
+    estimator = GaussianMixture(3, trainer_params={"accelerator": "cpu", "precision": 64, "max_epochs": 10}).fit(data)
+    assert math.isfinite(estimator.nll_)
+    assert estimator.predict(data).shape == (len(data),)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("covariance_type", ["spherical", "diag", "tied", "full"])
+def test_gpu_fit_predict(covariance_type: CovarianceType):
+    torch.manual_seed(0)
+    data, _ = sample_gmm(num_datapoints=1200, num_features=6, num_components=4, covariance_type=covariance_type)
+    prepared = PreparedData.from_array(data, torch.device("cuda"), torch.float32)
+    estimator = GaussianMixture(
+        4,
+        covariance_type=covariance_type,
+        batch_size=400,
+        trainer_params={"accelerator": "gpu", "devices": 1, "max_epochs": 15},
+    )
+    labels = estimator.fit_predict(prepared)
+    assert math.isfinite(estimator.nll_)
+    assert estimator.model_.means.device.type == "cpu"
+    assert torch.equal(labels, estimator.predict(prepared))

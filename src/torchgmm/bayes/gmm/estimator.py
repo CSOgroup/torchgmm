@@ -7,11 +7,13 @@ import numpy as np
 import torch
 
 from torchgmm.base import ConfigurableBaseEstimator
+from torchgmm.base._fast import PreparedData, resolve_fast_device_and_dtype
 from torchgmm.base.data import DataLoader, TensorLike, collate_tensor, dataset_from_tensors
 from torchgmm.base.estimator import PredictorMixin
 from torchgmm.bayes.core import CovarianceType
 from torchgmm.clustering import KMeans
 
+from ._fast import fit_gmm_fast, predict_labels_fast, predict_proba_and_nll_fast
 from .lightning_module import (
     GaussianMixtureKmeansInitLightningModule,
     GaussianMixtureLightningModule,
@@ -131,6 +133,32 @@ class GaussianMixture(
         -------
             The fitted Gaussian mixture.
         """
+        fast_target = resolve_fast_device_and_dtype(data, self.trainer_params)
+        if fast_target is not None:
+            device, dtype = fast_target
+            prepared = PreparedData.from_array(data, device, dtype)
+            max_epochs = int(self.trainer_params.get("max_epochs", 100))
+            user_params = self.trainer_params_user or {}
+            kmeans_max_epochs = int(user_params.get("max_epochs", 300))
+            model, converged, num_iter, nll, _ = fit_gmm_fast(
+                prepared,
+                num_components=self.num_components,
+                covariance_type=self.covariance_type,
+                init_strategy=self.init_strategy,
+                init_means=self.init_means,
+                convergence_tolerance=self.convergence_tolerance,
+                covariance_regularization=self.covariance_regularization,
+                batch_size=self.batch_size,
+                max_epochs=max_epochs,
+                kmeans_max_epochs=kmeans_max_epochs,
+                return_labels=False,
+            )
+            self.model_ = model
+            self.converged_ = converged
+            self.num_iter_ = num_iter
+            self.nll_ = nll
+            return self
+
         if (data.dtype in [torch.float64, np.float64]) and (self.trainer_params.get("precision", 32) == 32):
             raise ValueError(
                 "Data is of type float64. Transform it to float32 or use trainer_params={'precision': 64}."
@@ -211,6 +239,36 @@ class GaussianMixture(
         self.nll_ = cast(float, trainer.callback_metrics["nll"].item())
         return self
 
+    def fit_predict(self, data: TensorLike) -> torch.Tensor:
+        """Fit the model and return component predictions without re-uploading data."""
+        fast_target = resolve_fast_device_and_dtype(data, self.trainer_params)
+        if fast_target is not None:
+            device, dtype = fast_target
+            prepared = PreparedData.from_array(data, device, dtype)
+            max_epochs = int(self.trainer_params.get("max_epochs", 100))
+            user_params = self.trainer_params_user or {}
+            kmeans_max_epochs = int(user_params.get("max_epochs", 300))
+            model, converged, num_iter, nll, labels = fit_gmm_fast(
+                prepared,
+                num_components=self.num_components,
+                covariance_type=self.covariance_type,
+                init_strategy=self.init_strategy,
+                init_means=self.init_means,
+                convergence_tolerance=self.convergence_tolerance,
+                covariance_regularization=self.covariance_regularization,
+                batch_size=self.batch_size,
+                max_epochs=max_epochs,
+                kmeans_max_epochs=kmeans_max_epochs,
+                return_labels=True,
+            )
+            self.model_ = model
+            self.converged_ = converged
+            self.num_iter_ = num_iter
+            self.nll_ = nll
+            assert labels is not None
+            return labels
+        return super().fit_predict(data)
+
     def sample(self, num_datapoints: int) -> torch.Tensor:
         """
         Samples datapoints from the fitted Gaussian mixture.
@@ -242,6 +300,14 @@ class GaussianMixture(
         Note:
             See :meth:`score_samples` to obtain NLL values for individual datapoints.
         """
+        fast_target = resolve_fast_device_and_dtype(data, self.trainer_params)
+        if fast_target is not None:
+            device, dtype = fast_target
+            prepared = PreparedData.from_array(data, device, dtype)
+            chunk_size = self.batch_size or prepared.n_samples
+            _, nll = predict_proba_and_nll_fast(prepared, self.model_, chunk_size, need_proba=False, need_nll=True)
+            assert nll is not None
+            return float(nll.mean().item())
         loader = DataLoader(
             dataset_from_tensors(data),
             batch_size=self.batch_size or len(data),
@@ -266,6 +332,14 @@ class GaussianMixture(
             a subset of the predictions. If you want to aggregate predictions, make sure to gather
             the values returned from this method.
         """
+        fast_target = resolve_fast_device_and_dtype(data, self.trainer_params)
+        if fast_target is not None:
+            device, dtype = fast_target
+            prepared = PreparedData.from_array(data, device, dtype)
+            chunk_size = self.batch_size or prepared.n_samples
+            _, nll = predict_proba_and_nll_fast(prepared, self.model_, chunk_size, need_proba=False, need_nll=True)
+            assert nll is not None
+            return nll
         loader = DataLoader(
             dataset_from_tensors(data),
             batch_size=self.batch_size or len(data),
@@ -294,6 +368,17 @@ class GaussianMixture(
             a subset of the predictions. If you want to aggregate predictions, make sure to gather
             the values returned from this method.
         """
+        fast_target = resolve_fast_device_and_dtype(data, self.trainer_params)
+        if fast_target is not None:
+            device, dtype = fast_target
+            prepared = PreparedData.from_array(data, device, dtype)
+            chunk_size = self.batch_size or prepared.n_samples
+            priors = self.model_.component_probs.to(device=device, dtype=dtype)
+            means = self.model_.means.to(device=device, dtype=dtype)
+            prec_chol = self.model_.precisions_cholesky.to(device=device, dtype=dtype)
+            return predict_labels_fast(
+                prepared, priors, means, prec_chol, self.model_.config.covariance_type, chunk_size
+            )
         return self.predict_proba(data).argmax(-1)
 
     def predict_proba(self, data: TensorLike) -> torch.Tensor:
@@ -315,6 +400,14 @@ class GaussianMixture(
             a subset of the predictions. If you want to aggregate predictions, make sure to gather
             the values returned from this method.
         """
+        fast_target = resolve_fast_device_and_dtype(data, self.trainer_params)
+        if fast_target is not None:
+            device, dtype = fast_target
+            prepared = PreparedData.from_array(data, device, dtype)
+            chunk_size = self.batch_size or prepared.n_samples
+            probs, _ = predict_proba_and_nll_fast(prepared, self.model_, chunk_size, need_proba=True, need_nll=False)
+            assert probs is not None
+            return probs
         loader = DataLoader(
             dataset_from_tensors(data),
             batch_size=self.batch_size or len(data),

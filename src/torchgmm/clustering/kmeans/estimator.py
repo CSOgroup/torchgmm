@@ -7,9 +7,11 @@ import numpy as np
 import torch
 
 from torchgmm.base import ConfigurableBaseEstimator
+from torchgmm.base._fast import PreparedData, resolve_fast_device_and_dtype
 from torchgmm.base.data import DataLoader, TensorLike, collate_tensor, dataset_from_tensors
 from torchgmm.base.estimator import PredictorMixin, TransformerMixin
 
+from ._fast import fit_kmeans_fast, predict_kmeans_fast
 from .lightning_module import (
     FeatureVarianceLightningModule,
     KMeansLightningModule,
@@ -105,6 +107,26 @@ class KMeans(
         -------
             The fitted KMeans model.
         """
+        fast_target = resolve_fast_device_and_dtype(data, self.trainer_params)
+        if fast_target is not None:
+            device, dtype = fast_target
+            prepared = PreparedData.from_array(data, device, dtype)
+            max_epochs = int(self.trainer_params.get("max_epochs", 300))
+            model, converged, num_iter, inertia = fit_kmeans_fast(
+                prepared,
+                num_clusters=self.num_clusters,
+                init_strategy=self.init_strategy,
+                convergence_tolerance=self.convergence_tolerance,
+                batch_size=self.batch_size,
+                max_epochs=max_epochs,
+            )
+            self.model_ = model
+            self.converged_ = converged
+            self.num_iter_ = num_iter
+            if not np.isnan(inertia):
+                self.inertia_ = inertia
+            return self
+
         if (data.dtype in [torch.float64, np.float64]) and (self.trainer_params.get("precision", 32) == 32):
             raise ValueError(
                 "Data is of type float64. Transform it to float32 or use trainer_params={'precision': 64}."
@@ -185,6 +207,12 @@ class KMeans(
             a subset of the predictions. If you want to aggregate predictions, make sure to gather
             the values returned from this method.
         """
+        fast_target = resolve_fast_device_and_dtype(data, self.trainer_params)
+        if fast_target is not None:
+            device, dtype = fast_target
+            prepared = PreparedData.from_array(data, device, dtype)
+            chunk_size = self.batch_size or prepared.n_samples
+            return predict_kmeans_fast(prepared, self.model_, chunk_size, "assignments")
         loader = DataLoader(
             dataset_from_tensors(data),
             batch_size=self.batch_size or len(data),
@@ -208,6 +236,12 @@ class KMeans(
         Note:
             See :meth:`score_samples` to obtain the inertia for individual sequences.
         """
+        fast_target = resolve_fast_device_and_dtype(data, self.trainer_params)
+        if fast_target is not None:
+            device, dtype = fast_target
+            prepared = PreparedData.from_array(data, device, dtype)
+            chunk_size = self.batch_size or prepared.n_samples
+            return float(predict_kmeans_fast(prepared, self.model_, chunk_size, "inertias").mean().item())
         loader = DataLoader(
             dataset_from_tensors(data),
             batch_size=self.batch_size or len(data),
@@ -233,6 +267,12 @@ class KMeans(
             a subset of the predictions. If you want to aggregate predictions, make sure to gather
             the values returned from this method.
         """
+        fast_target = resolve_fast_device_and_dtype(data, self.trainer_params)
+        if fast_target is not None:
+            device, dtype = fast_target
+            prepared = PreparedData.from_array(data, device, dtype)
+            chunk_size = self.batch_size or prepared.n_samples
+            return predict_kmeans_fast(prepared, self.model_, chunk_size, "inertias")
         loader = DataLoader(
             dataset_from_tensors(data),
             batch_size=self.batch_size or len(data),
@@ -259,6 +299,12 @@ class KMeans(
             a subset of the predictions. If you want to aggregate predictions, make sure to gather
             the values returned from this method.
         """
+        fast_target = resolve_fast_device_and_dtype(data, self.trainer_params)
+        if fast_target is not None:
+            device, dtype = fast_target
+            prepared = PreparedData.from_array(data, device, dtype)
+            chunk_size = self.batch_size or prepared.n_samples
+            return predict_kmeans_fast(prepared, self.model_, chunk_size, "distances")
         loader = DataLoader(
             dataset_from_tensors(data),
             batch_size=self.batch_size or len(data),
