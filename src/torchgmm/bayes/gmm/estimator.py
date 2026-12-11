@@ -1,26 +1,18 @@
 from __future__ import annotations
 
-import logging
-from typing import Any, cast
+from typing import Any
 
-import numpy as np
 import torch
 
 from torchgmm.base import ConfigurableBaseEstimator
-from torchgmm.base.data import DataLoader, TensorLike, collate_tensor, dataset_from_tensors
+from torchgmm.base.data import PreparedData, TensorLike
 from torchgmm.base.estimator import PredictorMixin
+from torchgmm.base.runtime import run_with_runtime
 from torchgmm.bayes.core import CovarianceType
-from torchgmm.clustering import KMeans
 
-from .lightning_module import (
-    GaussianMixtureKmeansInitLightningModule,
-    GaussianMixtureLightningModule,
-    GaussianMixtureRandomInitLightningModule,
-)
-from .model import GaussianMixtureModel, GaussianMixtureModelConfig
+from .engine import fit_gmm, predict_labels, predict_proba_and_nll
+from .model import GaussianMixtureModel
 from .types import GaussianMixtureInitStrategy
-
-logger = logging.getLogger(__name__)
 
 
 class GaussianMixture(
@@ -30,19 +22,15 @@ class GaussianMixture(
     """
     Probabilistic model assuming that data is generated from a mixture of Gaussians.
 
-    The mixture is assumed to be composed of a fixed number of components with individual means
-    and covariances. More information on Gaussian mixture models (GMMs) is available on
-    `Wikipedia <https://en.wikipedia.org/wiki/Mixture_model>`_.
+    Parameters are estimated via single-pass EM directly in PyTorch, supporting single CPU,
+    single GPU, MPS, and multi-device DDP execution. Hardware and execution options can be
+    passed either as direct keyword arguments (``accelerator``, ``devices``, ``max_epochs``,
+    ``precision``, ``strategy``, ``enable_progress_bar``) or via a legacy ``trainer_params``
+    dictionary.
 
     See Also
     --------
-        .. currentmodule:: torchgmm.bayes.gmm
-        .. autosummary::
-            :nosignatures:
-            :template: classes/pytorch_module.rst
-
-            GaussianMixtureModel
-            GaussianMixtureModelConfig
+        :class:`GaussianMixtureModel`, :class:`GaussianMixtureModelConfig`
     """
 
     #: The fitted PyTorch module with all estimated parameters.
@@ -64,46 +52,14 @@ class GaussianMixture(
         convergence_tolerance: float = 1e-3,
         covariance_regularization: float = 1e-6,
         batch_size: int | None = None,
+        max_epochs: int | None = None,
+        accelerator: str | torch.device | None = None,
+        devices: int | list[int] | str | None = None,
+        precision: int | str | torch.dtype | None = None,
+        strategy: str | None = None,
+        enable_progress_bar: bool | None = None,
         trainer_params: dict[str, Any] | None = None,
     ):
-        """
-        Args:
-            num_components: The number of components in the GMM. The dimensionality of each
-                component is automatically inferred from the data.
-            covariance_type: The type of covariance to assume for all Gaussian components.
-            init_strategy: The strategy for initializing component means and covariances.
-            init_means: An optional initial guess for the means of the components. If provided,
-                must be a tensor of shape ``[num_components, num_features]``. If this is given,
-                the ``init_strategy`` is ignored and the means are handled as if K-means
-                initialization has been run.
-            convergence_tolerance: The change in the per-datapoint negative log-likelihood which
-                implies that training has converged.
-            covariance_regularization: A small value which is added to the diagonal of the
-                covariance matrix to ensure that it is positive semi-definite.
-            batch_size: The batch size to use when fitting the model. If not provided, the full
-                data will be used as a single batch. Set this if the full data does not fit into
-                memory.
-            num_workers: The number of workers to use for loading the data. Only used if a PyTorch
-                dataset is passed to :meth:`fit` or related methods.
-            trainer_params: Initialization parameters to use when initializing a PyTorch Lightning
-                trainer. By default, it disables various stdout logs unless TorchGMM is configured to
-                do verbose logging. Checkpointing and logging are disabled regardless of the log
-                level. This estimator further sets the following overridable defaults:
-
-                - ``max_epochs=100``
-
-        Note:
-            The number of epochs passed to the initializer only define the number of optimization
-            epochs. Prior to that, initialization is run which may perform additional iterations
-            through the data.
-
-        Note:
-            For batch training, the number of epochs run (i.e. the number of passes through the
-            data), does not align with the number of epochs passed to the initializer. This is
-            because the EM algorithm needs to be split up across two epochs. The actual number of
-            minimum/maximum epochs is, thus, doubled. Nonetheless, :attr:`num_iter_` indicates how
-            many EM iterations have been run.
-        """
         super().__init__(
             default_params={"max_epochs": 100},
             user_params=trainer_params,
@@ -115,210 +71,110 @@ class GaussianMixture(
         self.init_means = init_means
         self.convergence_tolerance = convergence_tolerance
         self.covariance_regularization = covariance_regularization
-
         self.batch_size = batch_size
+        self.max_epochs = max_epochs
+        self.accelerator = str(accelerator) if isinstance(accelerator, torch.device) else accelerator
+        self.devices = devices
+        self.precision = 64 if precision is torch.float64 else 32 if precision is torch.float32 else precision
+        self.strategy = strategy
+        self.enable_progress_bar = enable_progress_bar
 
-    def fit(self, data: TensorLike) -> GaussianMixture:
-        """
-        Fits the Gaussian mixture on the provided data, estimating component priors, means and
-        covariances. Parameters are estimated using the EM algorithm.
+    def _kmeans_max_epochs(self) -> int:
+        if self.max_epochs is not None:
+            return int(self.max_epochs)
+        if self.trainer_params_user and "max_epochs" in self.trainer_params_user:
+            return int(self.trainer_params_user["max_epochs"])
+        return 300
 
-        Args:
-            data: The tabular data to fit on. The dimensionality of the Gaussian mixture is
-                automatically inferred from this data.
-
-        Returns
-        -------
-            The fitted Gaussian mixture.
-        """
-        if (data.dtype in [torch.float64, np.float64]) and (self.trainer_params.get("precision", 32) == 32):
-            raise ValueError(
-                "Data is of type float64. Transform it to float32 or use trainer_params={'precision': 64}."
-            )
-
-        logging_level = logging.getLogger("lightning.pytorch").getEffectiveLevel()
-        logging.getLogger("lightning.pytorch").setLevel(logging.ERROR)
-
-        # Initialize the model
-        num_features = len(data[0])
-        config = GaussianMixtureModelConfig(
+    def fit(self, data: TensorLike | PreparedData) -> GaussianMixture:
+        """Fit the Gaussian mixture on ``data`` using the EM algorithm."""
+        config = self.runtime_config(default_max_epochs=100)
+        model, converged, num_iter, nll, _ = run_with_runtime(
+            config,
+            data,
+            fit_gmm,
             num_components=self.num_components,
-            num_features=num_features,
-            covariance_type=self.covariance_type,  # type: ignore
-        )
-        self.model_ = GaussianMixtureModel(config)
-
-        # Setup the data loading
-        loader = DataLoader(
-            dataset_from_tensors(data),
-            batch_size=self.batch_size or len(data),
-            collate_fn=collate_tensor,
-        )
-        is_batch_training = self._num_batches_per_epoch(loader) > 1
-
-        # Run k-means if required or copy means
-        if self.init_means is not None:
-            self.model_.means.copy_(self.init_means)
-        elif self.init_strategy in ("kmeans", "kmeans++"):
-            params = self.trainer_params_user
-            params = {**(params or {}), **{"enable_progress_bar": False}}
-            if self.init_strategy == "kmeans++":
-                params = {**(params or {}), **{"max_epochs": 0}}
-
-            estimator = KMeans(
-                self.num_components,
-                batch_size=self.batch_size,
-                trainer_params=params,
-            ).fit(data)
-            self.model_.means.copy_(estimator.model_.centroids)
-
-        # Run initialization
-        if self.init_strategy in ("kmeans", "kmeans++") and self.init_means is None:
-            module = GaussianMixtureKmeansInitLightningModule(
-                self.model_,
-                covariance_regularization=self.covariance_regularization,
-            )
-            self.trainer(max_epochs=1, enable_progress_bar=False).fit(module, loader)
-        else:
-            module = GaussianMixtureRandomInitLightningModule(
-                self.model_,
-                covariance_regularization=self.covariance_regularization,
-                is_batch_training=is_batch_training,
-                use_model_means=self.init_means is not None,
-            )
-            self.trainer(max_epochs=1 + int(is_batch_training), enable_progress_bar=False).fit(module, loader)
-
-        logging.getLogger("lightning.pytorch").setLevel(logging_level)
-
-        # Fit model
-        module = GaussianMixtureLightningModule(
-            self.model_,
+            covariance_type=self.covariance_type,
+            init_strategy=self.init_strategy,
+            init_means=self.init_means,
             convergence_tolerance=self.convergence_tolerance,
             covariance_regularization=self.covariance_regularization,
-            is_batch_training=is_batch_training,
+            batch_size=self.batch_size,
+            max_epochs=config.max_epochs,
+            kmeans_max_epochs=self._kmeans_max_epochs(),
+            enable_progress_bar=config.enable_progress_bar,
+            return_labels=False,
         )
-        trainer = self.trainer(
-            max_epochs=cast(int, self.trainer_params["max_epochs"]) * (1 + int(is_batch_training)),
-            enable_progress_bar=self.trainer_params.get("enable_progress_bar", True),
-        )
-        trainer.fit(module, loader)
-
-        # Assign convergence properties
-        self.num_iter_ = int(module.fit_num_epochs.item())
-        if is_batch_training:
-            self.num_iter_ //= 2
-        self.converged_ = bool(module.fit_stopped_early.item())
-        self.nll_ = cast(float, trainer.callback_metrics["nll"].item())
+        self.model_ = model
+        self.converged_ = converged
+        self.num_iter_ = num_iter
+        self.nll_ = nll
         return self
 
+    def fit_predict(self, data: TensorLike | PreparedData) -> torch.Tensor:
+        """Fit the Gaussian mixture on ``data`` and return component predictions."""
+        config = self.runtime_config(default_max_epochs=100)
+        model, converged, num_iter, nll, labels = run_with_runtime(
+            config,
+            data,
+            fit_gmm,
+            num_components=self.num_components,
+            covariance_type=self.covariance_type,
+            init_strategy=self.init_strategy,
+            init_means=self.init_means,
+            convergence_tolerance=self.convergence_tolerance,
+            covariance_regularization=self.covariance_regularization,
+            batch_size=self.batch_size,
+            max_epochs=config.max_epochs,
+            kmeans_max_epochs=self._kmeans_max_epochs(),
+            enable_progress_bar=config.enable_progress_bar,
+            return_labels=True,
+        )
+        self.model_ = model
+        self.converged_ = converged
+        self.num_iter_ = num_iter
+        self.nll_ = nll
+        if labels is not None:
+            return labels
+        return self.predict(data)
+
+    def _prepare_inference(self, data: TensorLike | PreparedData) -> tuple[PreparedData, int]:
+        config = self.runtime_config(default_max_epochs=100).single_device()
+        prepared = PreparedData.from_array(data, config.device_for_rank(0), config.dtype)
+        chunk_size = self.batch_size or prepared.n_samples
+        return prepared, chunk_size
+
     def sample(self, num_datapoints: int) -> torch.Tensor:
-        """
-        Samples datapoints from the fitted Gaussian mixture.
-
-        Args:
-            num_datapoints: The number of datapoints to sample.
-
-        Returns
-        -------
-            A tensor of shape ``[num_datapoints, dim]`` providing the samples.
-
-        Note:
-            This method does not parallelize across multiple processes, i.e. performs no
-            synchronization.
-        """
+        """Sample ``num_datapoints`` datapoints from the fitted Gaussian mixture."""
         return self.model_.sample(num_datapoints)
 
-    def score(self, data: TensorLike) -> float:
-        """
-        Computes the average negative log-likelihood (NLL) of the provided datapoints.
+    def score(self, data: TensorLike | PreparedData) -> float:
+        """Compute the average negative log-likelihood (NLL) of ``data``."""
+        prepared, chunk_size = self._prepare_inference(data)
+        _, nll = predict_proba_and_nll(prepared, self.model_, chunk_size, need_proba=False, need_nll=True)
+        assert nll is not None
+        return float(nll.mean().item())
 
-        Args:
-            data: The datapoints for which to evaluate the NLL.
+    def score_samples(self, data: TensorLike | PreparedData) -> torch.Tensor:
+        """Compute the per-datapoint negative log-likelihood (NLL) for ``data``."""
+        prepared, chunk_size = self._prepare_inference(data)
+        _, nll = predict_proba_and_nll(prepared, self.model_, chunk_size, need_proba=False, need_nll=True)
+        assert nll is not None
+        return nll
 
-        Returns
-        -------
-            The average NLL of all datapoints.
+    def predict(self, data: TensorLike | PreparedData) -> torch.Tensor:
+        """Compute the most likely component index for each datapoint."""
+        prepared, chunk_size = self._prepare_inference(data)
+        device = prepared.device
+        dtype = prepared.dtype
+        priors = self.model_.component_probs.to(device=device, dtype=dtype)
+        means = self.model_.means.to(device=device, dtype=dtype)
+        prec_chol = self.model_.precisions_cholesky.to(device=device, dtype=dtype)
+        return predict_labels(prepared, priors, means, prec_chol, self.model_.config.covariance_type, chunk_size)
 
-        Note:
-            See :meth:`score_samples` to obtain NLL values for individual datapoints.
-        """
-        loader = DataLoader(
-            dataset_from_tensors(data),
-            batch_size=self.batch_size or len(data),
-            collate_fn=collate_tensor,
-        )
-        result = self.trainer().test(GaussianMixtureLightningModule(self.model_), loader, verbose=False)
-        return result[0]["nll"]
-
-    def score_samples(self, data: TensorLike) -> torch.Tensor:
-        """
-        Computes the negative log-likelihood (NLL) of each of the provided datapoints.
-
-        Args:
-            data: The datapoints for which to compute the NLL.
-
-        Returns
-        -------
-            A tensor of shape ``[num_datapoints]`` with the NLL for each datapoint.
-
-        Attention:
-            When calling this function in a multi-process environment, each process receives only
-            a subset of the predictions. If you want to aggregate predictions, make sure to gather
-            the values returned from this method.
-        """
-        loader = DataLoader(
-            dataset_from_tensors(data),
-            batch_size=self.batch_size or len(data),
-            collate_fn=collate_tensor,
-        )
-        result = self.trainer().predict(GaussianMixtureLightningModule(self.model_), loader)
-        return torch.stack([x[1] for x in cast(list[tuple[torch.Tensor, torch.Tensor]], result)])
-
-    def predict(self, data: TensorLike) -> torch.Tensor:
-        """
-        Computes the most likely components for each of the provided datapoints.
-
-        Args:
-            data: The datapoints for which to obtain the most likely components.
-
-        Returns
-        -------
-            A tensor of shape ``[num_datapoints]`` with the indices of the most likely components.
-
-        Note:
-            Use :meth:`predict_proba` to obtain probabilities for each component instead of the
-            most likely component only.
-
-        Attention:
-            When calling this function in a multi-process environment, each process receives only
-            a subset of the predictions. If you want to aggregate predictions, make sure to gather
-            the values returned from this method.
-        """
-        return self.predict_proba(data).argmax(-1)
-
-    def predict_proba(self, data: TensorLike) -> torch.Tensor:
-        """
-        Computes a distribution over the components for each of the provided datapoints.
-
-        Args:
-            data: The datapoints for which to compute the component assignment probabilities.
-
-        Returns
-        -------
-            A tensor of shape ``[num_datapoints, num_components]`` with the assignment
-            probabilities for each component and datapoint. Note that each row of the vector sums
-            to 1, i.e. the returned tensor provides a proper distribution over the components for
-            each datapoint.
-
-        Attention:
-            When calling this function in a multi-process environment, each process receives only
-            a subset of the predictions. If you want to aggregate predictions, make sure to gather
-            the values returned from this method.
-        """
-        loader = DataLoader(
-            dataset_from_tensors(data),
-            batch_size=self.batch_size or len(data),
-            collate_fn=collate_tensor,
-        )
-        result = self.trainer().predict(GaussianMixtureLightningModule(self.model_), loader)
-        return torch.cat([x[0] for x in cast(list[tuple[torch.Tensor, torch.Tensor]], result)])
+    def predict_proba(self, data: TensorLike | PreparedData) -> torch.Tensor:
+        """Compute component assignment probabilities of shape ``[num_datapoints, num_components]``."""
+        prepared, chunk_size = self._prepare_inference(data)
+        probs, _ = predict_proba_and_nll(prepared, self.model_, chunk_size, need_proba=True, need_nll=False)
+        assert probs is not None
+        return probs
