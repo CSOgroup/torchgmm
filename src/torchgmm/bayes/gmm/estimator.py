@@ -6,8 +6,8 @@ import torch
 
 from torchgmm.base import ConfigurableBaseEstimator
 from torchgmm.base.data import PreparedData, TensorLike
+from torchgmm.base.distributed import run_with_runtime
 from torchgmm.base.estimator import PredictorMixin
-from torchgmm.base.runtime import run_with_runtime
 from torchgmm.bayes.core import CovarianceType
 
 from .engine import fit_gmm, predict_labels, predict_proba_and_nll
@@ -39,7 +39,7 @@ class GaussianMixture(
     converged_: bool
     #: The number of iterations the model was fitted for, excluding initialization.
     num_iter_: int
-    #: The average per-datapoint negative log-likelihood at the last training step.
+    #: The average per-datapoint negative log-likelihood of the fitted parameters.
     nll_: float
 
     def __init__(
@@ -103,34 +103,31 @@ class GaussianMixture(
 
     def fit(self, data: TensorLike | PreparedData) -> GaussianMixture:
         """Fit the Gaussian mixture on ``data`` using the EM algorithm."""
-        config = self.runtime_config(default_max_epochs=100)
-        model, converged, num_iter, nll, _ = run_with_runtime(
-            config, data, fit_gmm, **self._fit_kwargs(config, return_labels=False)
-        )
-        self.model_ = model
-        self.converged_ = converged
-        self.num_iter_ = num_iter
-        self.nll_ = nll
+        self._fit_with_runtime(data, return_labels=False)
         return self
 
     def fit_predict(self, data: TensorLike | PreparedData) -> torch.Tensor:
         """Fit the Gaussian mixture on ``data`` and return component predictions."""
+        if type(self).fit is not GaussianMixture.fit or type(self).predict is not GaussianMixture.predict:
+            return self.fit(data).predict(data)
+        labels = self._fit_with_runtime(data, return_labels=True)
+        return self.predict(data) if labels is None else labels
+
+    def _fit_with_runtime(self, data: TensorLike | PreparedData, *, return_labels: bool) -> torch.Tensor | None:
         config = self.runtime_config(default_max_epochs=100)
         model, converged, num_iter, nll, labels = run_with_runtime(
-            config, data, fit_gmm, **self._fit_kwargs(config, return_labels=True)
+            config, data, fit_gmm, **self._fit_kwargs(config, return_labels=return_labels)
         )
         self.model_ = model
         self.converged_ = converged
         self.num_iter_ = num_iter
         self.nll_ = nll
-        if labels is not None:
-            return labels
-        return self.predict(data)
+        return labels
 
     def _prepare_inference(self, data: TensorLike | PreparedData) -> tuple[PreparedData, int]:
         config = self.runtime_config(default_max_epochs=100).single_device()
         prepared = PreparedData.from_array(data, config.device_for_rank(0), config.dtype)
-        chunk_size = prepared.resolve_chunk_size(self.batch_size)
+        chunk_size = prepared.resolve_chunk_size(self.batch_size, self.num_components)
         return prepared, chunk_size
 
     def sample(self, num_datapoints: int) -> torch.Tensor:

@@ -138,11 +138,7 @@ class Configurable(Generic[C_co]):
         model = cls(config)  # type: ignore
         with (path / "parameters.pt").open("rb") as f:
             state_dict = torch.load(f, weights_only=True)
-        for v in state_dict.values():
-            if isinstance(v, torch.Tensor) and v.is_floating_point():
-                model = model.to(dtype=v.dtype)  # pylint: disable=no-member
-                break
-        model.load_state_dict(state_dict)  # pylint: disable=no-member
+        _restore_parameters(model, state_dict)
         return model
 
     def clone(self: M, copy_parameters: bool = True) -> M:
@@ -159,8 +155,17 @@ class Configurable(Generic[C_co]):
         """
         cloned = self.__class__(self.config)  # type: ignore
         if copy_parameters:
-            cloned.load_state_dict(self.state_dict())  # pylint: disable=no-member
+            _restore_parameters(cloned, self.state_dict())
         return cloned
+
+
+def _restore_parameters(model: nn.Module, state_dict: dict[str, torch.Tensor]) -> None:
+    # load_state_dict casts incoming values to the module's current buffer dtype.
+    for value in state_dict.values():
+        if isinstance(value, torch.Tensor) and value.is_floating_point():
+            model.to(dtype=value.dtype)
+            break
+    model.load_state_dict(state_dict)
 
 
 def _init_config(target: type[Any], args: dict[str, Any]) -> Any:

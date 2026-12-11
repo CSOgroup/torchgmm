@@ -91,12 +91,30 @@ estimator = KMeans(3, accelerator="gpu", devices=1)
 estimator = KMeans(3, accelerator="gpu", devices=2)
 ```
 
-For multi-node training, launch your script with `torchrun` (or any externally initialized `torch.distributed`
-process group) — TorchGMM automatically uses the active process group and `LOCAL_RANK`:
+With `torchrun`, initialize the process group in your training script. Each process should
+load the same full input. TorchGMM partitions the rows across ranks during fitting.
+If you already partition the data yourself, pass a rank-local `PreparedData` instance.
 
-```bash
-torchrun --nnodes=4 --nproc_per_node=1 train.py
+```python
+# train.py
+import os
+
+import torch
+import torch.distributed as dist
+
+from torchgmm.clustering import KMeans
+
+torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+dist.init_process_group("nccl")
+try:
+    X = torch.load("data.pt", map_location="cpu", weights_only=True)
+    estimator = KMeans(3, accelerator="gpu").fit(X)
+finally:
+    dist.destroy_process_group()
 ```
+
+Run this example on two local GPUs with `torchrun --standalone --nproc-per-node=2 train.py`.
+For multiple nodes, use the same script with your cluster's rendezvous settings.
 
 ### Implemented Models
 

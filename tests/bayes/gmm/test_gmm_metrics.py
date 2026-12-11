@@ -31,10 +31,11 @@ def _test_covariance(
     sk_aggregator: Callable[[Any, Any, Any, Any, Any], Any],
 ):
     reg = 1e-5
-    means = torch.tensor([[3.0, 2.5], [2.5, 1.0], [4.0, 2.0]])
     data1 = torch.tensor([[5.0, 2.0], [3.0, 4.0], [1.0, 0.0]])
     responsibilities1 = torch.tensor([[0.3, 0.3, 0.4], [0.8, 0.1, 0.1], [0.4, 0.5, 0.1]])
 
+    # sklearn's moment identities assume that each mean is the weighted sample mean.
+    means = (responsibilities1.t() @ data1) / responsibilities1.sum(0)[:, None]
     actual = estimate_gaussian_covariances(data1, responsibilities1, means, covariance_type, reg=reg)
     expected = sk_aggregator(  # type: ignore
         responsibilities1.numpy(),
@@ -49,6 +50,7 @@ def _test_covariance(
     responsibilities2 = torch.tensor([[0.7, 0.2, 0.1], [0.5, 0.4, 0.1]])
     data = torch.cat([data1, data2])
     responsibilities = torch.cat([responsibilities1, responsibilities2])
+    means = (responsibilities.t() @ data) / responsibilities.sum(0)[:, None]
     actual = estimate_gaussian_covariances(data, responsibilities, means, covariance_type, reg=reg)
     expected = sk_aggregator(  # type: ignore
         responsibilities.numpy(),
@@ -58,3 +60,13 @@ def _test_covariance(
         reg,
     ).astype(np.float32)
     assert torch.allclose(actual, torch.from_numpy(expected), atol=1e-5)
+
+
+def test_tied_covariance_about_non_average_centers():
+    data = torch.arange(1.0, 11.0)[:, None]
+    labels = torch.tensor([0, 0, 0, 0, 0, 1, 1, 1, 1, 1])
+    responsibilities = torch.nn.functional.one_hot(labels, num_classes=3).float()
+    centers = torch.tensor([[1.0], [10.0], [1e6]])
+    actual = estimate_gaussian_covariances(data, responsibilities, centers, "tied", reg=0)
+    expected = (data - centers[labels]).square().mean()
+    torch.testing.assert_close(actual.squeeze(), expected)

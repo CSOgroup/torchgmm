@@ -188,6 +188,7 @@ def test_gpu_fit_predict(covariance_type: CovarianceType):
     labels = estimator.fit_predict(prepared)
     assert math.isfinite(estimator.nll_)
     assert estimator.model_.means.device.type == "cpu"
+    assert PreparedData.from_array(prepared, torch.device("cuda:0"), torch.float32) is prepared
     assert torch.equal(labels, estimator.predict(prepared))
 
 
@@ -232,6 +233,9 @@ def test_clone_and_float64_save_load(tmp_path):
     gmm64.save(tmp_path)
     loaded = GaussianMixture.load(tmp_path)
     assert loaded.model_.means.dtype == torch.float64
+    cloned_model = gmm64.model_.clone()
+    assert cloned_model.means.dtype == torch.float64
+    torch.testing.assert_close(cloned_model.means, gmm64.model_.means, atol=0, rtol=0)
     assert torch.equal(loaded.predict(data64), gmm64.predict(data64))
 
 
@@ -252,5 +256,65 @@ def test_nonresident_auto_chunk_size():
         n_features=4,
     )
     # Must bound chunk size when on_device=False and batch_size=None
-    assert prep.resolve_chunk_size(None) <= 1000
+    assert prep.resolve_chunk_size(None, num_components=10000) < 1000
+    prep.on_device = True
+    assert prep.resolve_chunk_size(None, num_components=50000) < 1000
     assert prep.resolve_chunk_size(128) == 128
+
+
+@pytest.mark.parametrize("covariance_type", ["diag", "spherical", "tied", "full"])
+@pytest.mark.parametrize("batch_size", [None, 127])
+def test_tight_components_match_float64(covariance_type, batch_size):
+    generator = torch.Generator().manual_seed(17)
+    centers = torch.tensor([[-100.0] * 3, [100.0] * 3])
+    data = centers.repeat_interleave(500, dim=0) + 0.01 * torch.randn(1000, 3, generator=generator)
+    params = {"covariance_type": covariance_type, "accelerator": "cpu", "init_means": centers, "batch_size": batch_size}
+    model = GaussianMixture(2, **params).fit(data)
+    reference = GaussianMixture(2, precision=64, **params).fit(data.double())
+    assert model.nll_ == pytest.approx(reference.nll_, abs=1e-4)
+    torch.testing.assert_close(model.model_.covariances.double(), reference.model_.covariances, rtol=1e-3, atol=1e-8)
+    torch.testing.assert_close(model.score_samples(data), -model.model_(data)[1])
+    assert torch.equal(model.predict(data), reference.predict(data.double()))
+
+
+@pytest.mark.parametrize("precision", [32, 64])
+def test_tied_kmeans_plus_plus_and_empty_components(precision):
+    data = torch.arange(1.0, 11.0)[:, None]
+    torch.manual_seed(2)
+    gmm = GaussianMixture(
+        2, accelerator="cpu", covariance_type="tied", init_strategy="kmeans++", precision=precision, max_epochs=0
+    ).fit(data)
+    centers = gmm.model_.means
+    # Initialization assigns to the nearest center, before applying the estimated priors.
+    nearest = (data - centers.t()).abs().argmin(dim=1)
+    residuals = data - centers[nearest]
+    assert gmm.model_.covariances.item() == pytest.approx(residuals.square().mean().item() + 1e-6)
+    centers = torch.tensor([[5.0], [1e9]])
+    empty = GaussianMixture(2, accelerator="cpu", covariance_type="tied", init_means=centers, precision=precision).fit(
+        data
+    )
+    assert empty.model_.covariances.item() == pytest.approx(data.var(unbiased=False).item() + 1e-6)
+
+
+@pytest.mark.parametrize("epochs", [0, 1, 3])
+def test_final_nll_matches_fitted_parameters(epochs):
+    data = torch.arange(1.0, 21.0)[:, None]
+    estimator = GaussianMixture(2, accelerator="cpu", init_strategy="random", max_epochs=epochs, batch_size=7)
+    labels = estimator.fit_predict(data)
+    assert estimator.nll_ == pytest.approx(estimator.score(data), abs=1e-6)
+    assert torch.equal(labels, estimator.predict(data))
+
+
+def test_fit_predict_honors_overrides():
+    class CustomMixture(GaussianMixture):
+        def fit(self, data):
+            self.received = data
+            return super().fit(data)
+
+        def predict(self, data):
+            return super().predict(data) + 1
+
+    data = torch.randn(100, 3)
+    model = CustomMixture(1, accelerator="cpu")
+    assert torch.all(model.fit_predict(data) == 1)
+    assert model.received is data

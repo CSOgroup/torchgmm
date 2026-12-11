@@ -5,270 +5,150 @@ import warnings
 
 import torch
 
-from torchgmm.base.runtime import Collective, PreparedData, make_progress_bar
-from torchgmm.bayes.core import cholesky_precision
+from torchgmm.base.data import PreparedData
+from torchgmm.base.distributed import Collective
+from torchgmm.base.runtime import make_progress_bar
+from torchgmm.bayes.core import CovarianceType, cholesky_precision, log_normal
+from torchgmm.bayes.core._jit import jit_log_normal
 from torchgmm.clustering.kmeans.engine import kmeans_lloyd, kmeans_plus_plus_init
+from torchgmm.clustering.kmeans.model import centroid_distances
 
 from .model import GaussianMixtureModel, GaussianMixtureModelConfig
 
 
-@torch.no_grad()
-def _log_normal(
-    x: torch.Tensor,
-    x2: torch.Tensor | None,
-    x_norm2: torch.Tensor | None,
-    means: torch.Tensor,
-    precisions_cholesky: torch.Tensor,
-    covariance_type: str,
-) -> torch.Tensor:
-    n_features = x.size(1)
-    if covariance_type == "full":
-        k = means.size(0)
-        mu_p = torch.bmm(means.unsqueeze(1), precisions_cholesky).squeeze(1)
-        if x.size(0) * k * n_features * x.element_size() <= 128 * 1024 * 1024:
-            l_all = precisions_cholesky.permute(1, 0, 2).reshape(n_features, k * n_features)
-            proj = x.matmul(l_all).view(x.size(0), k, n_features)
-            proj.sub_(mu_p.unsqueeze(0))
-            log_prob = proj.square_().sum(dim=-1)
-        else:
-            log_prob = x.new_empty((x.size(0), k))
-            for i in range(k):
-                inner = x.matmul(precisions_cholesky[i]) - mu_p[i]
-                log_prob[:, i] = inner.square().sum(dim=1)
-        logdet = precisions_cholesky.diagonal(dim1=-2, dim2=-1).log().sum(dim=-1)
-    elif covariance_type == "tied":
-        a = x.matmul(precisions_cholesky)
-        b = means.matmul(precisions_cholesky)
-        a_norm2 = a.square().sum(dim=1, keepdim=True)
-        b_norm2 = b.square().sum(dim=1).unsqueeze(0)
-        log_prob = (a_norm2 + b_norm2 - 2.0 * a.matmul(b.t())).clamp_min_(0.0)
-        logdet = precisions_cholesky.diagonal().log().sum()
-    elif covariance_type == "diag":
-        precisions = precisions_cholesky.square()
-        x_sq = x2 if x2 is not None else x.square()
-        x_prob = x_sq.matmul(precisions.t())
-        m_prob = (means.square() * precisions).sum(dim=1)
-        xm_prob = x.matmul((means * precisions).t())
-        log_prob = x_prob - 2.0 * xm_prob + m_prob
-        logdet = precisions_cholesky.log().sum(dim=1)
-    else:  # spherical
-        precisions = precisions_cholesky.square()
-        xn2 = x_norm2 if x_norm2 is not None else (x * x).sum(dim=1)
-        x_prob = xn2.unsqueeze(1) * precisions.unsqueeze(0)
-        m_prob = means.square().sum(dim=1) * precisions
-        xm_prob = x.matmul(means.t()) * precisions.unsqueeze(0)
-        log_prob = x_prob - 2.0 * xm_prob + m_prob
-        logdet = precisions_cholesky.log() * n_features
-
-    constant = math.log(2.0 * math.pi) * n_features
-    return logdet - 0.5 * (constant + log_prob)
-
-
-def _finalize_covariances(
-    covariance_type: str,
-    reg: float,
-    nk: torch.Tensor,
-    means: torch.Tensor,
-    *,
-    sum_x2: torch.Tensor | None = None,
-    sum_sq_diff: torch.Tensor | None = None,
-    xtx: torch.Tensor | None = None,
-    n_total: float = 0.0,
-    centered_full_cov: torch.Tensor | None = None,
-) -> torch.Tensor:
-    k, d = means.shape
-    device = means.device
-    dtype = means.dtype
-    eps = 10.0 * torch.finfo(dtype).eps
-    valid = nk > eps
-    nk_safe = nk.clamp_min(eps)
-
-    if covariance_type == "diag":
-        if sum_sq_diff is not None:
-            covars = torch.full((k, d), reg, device=device, dtype=dtype)
-            if valid.any():
-                covars[valid] = (sum_sq_diff[valid] / nk[valid].unsqueeze(1)).clamp_min_(0.0) + reg
-            return covars
-        assert sum_x2 is not None
-        covars = torch.full((k, d), reg, device=device, dtype=dtype)
-        if valid.any():
-            covars[valid] = (sum_x2[valid] / nk[valid].unsqueeze(1) - means[valid].square()).clamp_min_(0.0) + reg
-        return covars
-
-    if covariance_type == "spherical":
-        if sum_sq_diff is not None:
-            covars = torch.full((k,), reg, device=device, dtype=dtype)
-            if valid.any():
-                covars[valid] = (sum_sq_diff[valid] / nk[valid].unsqueeze(1)).mean(dim=1).clamp_min_(0.0) + reg
-            return covars
-        assert sum_x2 is not None
-        covars = torch.full((k,), reg, device=device, dtype=dtype)
-        if valid.any():
-            covars[valid] = (sum_x2[valid] / nk[valid].unsqueeze(1) - means[valid].square()).mean(dim=1).clamp_min_(
-                0.0
-            ) + reg
-        return covars
-
+def _can_expand(means: torch.Tensor, precisions: torch.Tensor, covariance_type: CovarianceType) -> bool:
+    """Avoid subtracting large, nearly equal terms in the quadratic and the variance."""
     if covariance_type == "tied":
-        assert xtx is not None
-        avg_x2 = xtx / n_total
-        avg_means2 = (nk_safe.unsqueeze(1) * means).t().matmul(means) / n_total
-        covars = avg_x2 - avg_means2
-        covars = 0.5 * (covars + covars.t())
-        covars.diagonal().add_(reg)
-        return covars
-
-    # covariance_type == "full"
-    assert centered_full_cov is not None
-    covars = torch.zeros((k, d, d), device=device, dtype=dtype)
-    if valid.any():
-        covars[valid] = centered_full_cov[valid] / nk[valid].view(-1, 1, 1)
-    covars = 0.5 * (covars + covars.transpose(-1, -2))
-    covars.diagonal(dim1=-2, dim2=-1).add_(reg)
-    return covars
+        return False
+    if covariance_type == "full":
+        scaled = torch.bmm(means.abs().unsqueeze(1), precisions.abs())
+    elif covariance_type == "diag":
+        scaled = means * precisions
+    else:
+        scaled = means * precisions[:, None]
+    # Error from the squared terms grows as eps * (mean / std)**2.
+    return bool(scaled.abs().amax() <= 16)
 
 
-@torch.no_grad()
+class _Moments:
+    """Weighted moments about fixed reference means, additive across batches and ranks."""
+
+    def __init__(self, reference: torch.Tensor, covariance_type: CovarianceType, *, use_expansion: bool = False):
+        self.reference = reference
+        self.raw = use_expansion and covariance_type in ("diag", "spherical")
+        self.covariance_type = covariance_type
+        k, d = reference.shape
+        self.count = reference.new_zeros(k)
+        self.offset = reference.new_zeros((k, d))
+        if covariance_type == "full":
+            self.scatter = reference.new_zeros((k, d, d))
+        elif covariance_type == "tied":
+            self.scatter = reference.new_zeros((d, d))
+        else:
+            self.scatter = reference.new_zeros((k, d))
+
+    def add_assigned(self, x: torch.Tensor, labels: torch.Tensor) -> None:
+        """Accumulate the initial partition, including centers chosen by K-Means++."""
+        self.count.add_(torch.bincount(labels, minlength=len(self.count)))
+        residual = x - self.reference[labels]
+        self.offset.index_add_(0, labels, residual)
+        if self.covariance_type == "tied":
+            self.scatter.addmm_(residual.t(), residual)
+        elif self.covariance_type == "full":
+            for i in range(len(self.count)):
+                diff = residual[labels == i]
+                self.scatter[i].addmm_(diff.t(), diff)
+        else:
+            self.scatter.index_add_(0, labels, residual.square())
+
+    def add_weighted(self, x: torch.Tensor, resp: torch.Tensor, x2: torch.Tensor | None = None) -> None:
+        self.count.add_(resp.sum(dim=0))
+        if self.raw:
+            self.offset.addmm_(resp.t(), x)
+            self.scatter.addmm_(resp.t(), x2 if x2 is not None else x.square())
+            return
+        for i in range(len(self.count)):
+            diff = x - self.reference[i]
+            weighted = diff * resp[:, i : i + 1]
+            self.offset[i].add_(weighted.sum(dim=0))
+            if self.covariance_type == "full":
+                self.scatter[i].addmm_(weighted.t(), diff)
+            elif self.covariance_type == "tied":
+                self.scatter.addmm_(weighted.t(), diff)
+            else:
+                self.scatter[i].add_((weighted * diff).sum(dim=0))
+
+    def finalize(
+        self, collective: Collective, reg: float, *, update_means: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        count = collective.all_reduce_sum(self.count)
+        scatter = collective.all_reduce_sum(self.scatter)
+        eps = 10.0 * torch.finfo(count.dtype).eps
+        safe_count = count.clamp_min(eps)
+        priors = safe_count / safe_count.sum()
+        valid = count > eps
+        means = self.reference
+        if update_means:
+            offset = collective.all_reduce_sum(self.offset)
+            shift = torch.where(valid[:, None], offset / safe_count[:, None], 0.0)
+            means = torch.where(valid[:, None], shift, means) if self.raw else means + shift
+            # Translate the scatter to the updated means. Empty components contribute
+            # no correction, even when their priors are floored.
+            if self.covariance_type == "tied":
+                scatter.addmm_(offset.t(), shift, alpha=-1)
+            elif self.covariance_type == "full":
+                scatter.baddbmm_(offset.unsqueeze(2), shift.unsqueeze(1), alpha=-1)
+            else:
+                scatter.addcmul_(offset, shift, value=-1)
+
+        if self.covariance_type in ("diag", "spherical"):
+            covars = torch.where(valid[:, None], scatter / safe_count[:, None], 0.0)
+            if self.covariance_type == "spherical":
+                covars = covars.mean(dim=1)
+            covars.clamp_min_(0.0).add_(reg)
+        else:
+            if self.covariance_type == "tied":
+                covars = scatter / count.sum()
+            else:
+                covars = torch.where(valid[:, None, None], scatter / safe_count[:, None, None], 0.0)
+            covars = 0.5 * (covars + covars.transpose(-1, -2))
+            covars.diagonal(dim1=-2, dim2=-1).add_(reg)
+        return priors, means, covars
+
+
 def _init_gmm_params(
     prepared: PreparedData,
     k: int,
-    covariance_type: str,
+    covariance_type: CovarianceType,
     init_strategy: str,
     init_means: torch.Tensor | None,
     reg: float,
     chunk_size: int,
     kmeans_max_epochs: int,
-    n_total: float,
     collective: Collective,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    device = prepared.device
-    dtype = prepared.dtype
-    d = prepared.n_features
-    eps = 10.0 * torch.finfo(dtype).eps
-    xtx = prepared.ensure_xtx(chunk_size, collective=collective) if covariance_type == "tied" else None
-
-    if init_means is not None:
-        means: torch.Tensor | None = init_means.to(device=device, dtype=dtype).clone()
-        use_hard_assign = True
-    elif init_strategy in ("kmeans", "kmeans++"):
-        centroids = kmeans_plus_plus_init(prepared, k, chunk_size, collective=collective)
-        if init_strategy == "kmeans":
-            centroids, _, _, _ = kmeans_lloyd(
-                prepared,
-                centroids,
-                chunk_size,
-                max_epochs=kmeans_max_epochs,
-                collective=collective,
-                enable_progress_bar=False,
-            )
-        means = centroids
-        use_hard_assign = True
-    else:
-        means = None
-        use_hard_assign = False
-
-    nk = torch.zeros(k, device=device, dtype=dtype)
-    sum_x = torch.zeros((k, d), device=device, dtype=dtype)
-    sum_sq_diff = torch.zeros((k, d), device=device, dtype=dtype) if covariance_type in ("diag", "spherical") else None
-    centered_full_cov = torch.zeros((k, d, d), device=device, dtype=dtype) if covariance_type == "full" else None
-
-    if use_hard_assign:
-        assert means is not None
-        ref_means = means
-        c_norm2 = (ref_means * ref_means).sum(dim=1).unsqueeze(0)
-        for _, _, x_c in prepared.iter_chunks(chunk_size):
-            dists = c_norm2 - 2.0 * (x_c @ ref_means.t())
-            assign = dists.argmin(dim=1)
-            counts = torch.bincount(assign, minlength=k).to(dtype)
-            nk.add_(counts)
-            if init_means is not None:
-                sum_x.index_add_(0, assign, x_c)
-            if covariance_type in ("diag", "spherical"):
-                assert sum_sq_diff is not None
-                diff_sq = (x_c - ref_means[assign]).square_()
-                sum_sq_diff.index_add_(0, assign, diff_sq)
-            elif covariance_type == "full":
-                assert centered_full_cov is not None
-                for i in range(k):
-                    mask = assign == i
-                    if mask.any():
-                        diff = x_c[mask] - ref_means[i]
-                        centered_full_cov[i].addmm_(diff.t(), diff)
-
-        collective.all_reduce_sum(nk)
-        if init_means is not None:
-            collective.all_reduce_sum(sum_x)
-        if sum_sq_diff is not None:
-            collective.all_reduce_sum(sum_sq_diff)
-        if centered_full_cov is not None:
-            collective.all_reduce_sum(centered_full_cov)
-
-        valid = nk > eps
-        if init_means is not None:
-            means = ref_means.clone()
-            if valid.any():
-                means[valid] = sum_x[valid] / nk[valid].unsqueeze(1)
-                delta = means[valid] - ref_means[valid]
-                if sum_sq_diff is not None:
-                    sum_sq_diff[valid] = (sum_sq_diff[valid] - nk[valid].unsqueeze(1) * delta.square()).clamp_min_(0.0)
-                if centered_full_cov is not None:
-                    centered_full_cov[valid] = centered_full_cov[valid] - nk[valid].view(-1, 1, 1) * (
-                        delta.unsqueeze(2) * delta.unsqueeze(1)
-                    )
-        nk_safe = nk.clamp_min(eps)
-    else:
-        ref_mean = prepared.ensure_x_mean(chunk_size, collective=collective)
-        for start, end, x_c in prepared.iter_chunks(chunk_size):
-            b = end - start
-            resp = torch.rand((b, k), device=device, dtype=dtype)
+    if init_means is None and init_strategy == "random":
+        reference = prepared.ensure_x_mean(chunk_size, collective).expand(k, -1)
+        moments = _Moments(reference, covariance_type)
+        for _, _, x in prepared.iter_chunks(chunk_size):
+            resp = torch.rand((len(x), k), device=x.device, dtype=x.dtype)
             resp.div_(resp.sum(dim=1, keepdim=True))
-            nk.add_(resp.sum(dim=0))
-            sum_x.addmm_(resp.t(), x_c)
-            if covariance_type in ("diag", "spherical"):
-                assert sum_sq_diff is not None
-                xc_sq = (x_c - ref_mean).square()
-                sum_sq_diff.addmm_(resp.t(), xc_sq)
-            elif covariance_type == "full":
-                assert centered_full_cov is not None
-                xc = x_c - ref_mean
-                buf = torch.empty_like(xc)
-                for i in range(k):
-                    torch.mul(xc, resp[:, i : i + 1], out=buf)
-                    centered_full_cov[i].addmm_(buf.t(), xc)
-
-        collective.all_reduce_sum(nk)
-        collective.all_reduce_sum(sum_x)
-        if sum_sq_diff is not None:
-            collective.all_reduce_sum(sum_sq_diff)
-        if centered_full_cov is not None:
-            collective.all_reduce_sum(centered_full_cov)
-
-        valid = nk > eps
-        nk_safe = nk.clamp_min(eps)
-        means = ref_mean.unsqueeze(0).expand(k, d).clone()
-        if valid.any():
-            means[valid] = sum_x[valid] / nk[valid].unsqueeze(1)
-            delta = means[valid] - ref_mean.unsqueeze(0)
-            if sum_sq_diff is not None:
-                sum_sq_diff[valid] = (sum_sq_diff[valid] - nk[valid].unsqueeze(1) * delta.square()).clamp_min_(0.0)
-            if centered_full_cov is not None:
-                centered_full_cov[valid] = centered_full_cov[valid] - nk[valid].view(-1, 1, 1) * (
-                    delta.unsqueeze(2) * delta.unsqueeze(1)
+            moments.add_weighted(x, resp)
+        priors, means, covars = moments.finalize(collective, reg)
+    else:
+        if init_means is not None:
+            centers = init_means.to(device=prepared.device, dtype=prepared.dtype)
+        else:
+            centers = kmeans_plus_plus_init(prepared, k, chunk_size, collective=collective)
+            if init_strategy == "kmeans":
+                centers, _, _ = kmeans_lloyd(
+                    prepared, centers, chunk_size, max_epochs=kmeans_max_epochs, collective=collective
                 )
-
-    priors = nk_safe / nk_safe.sum()
-    covars = _finalize_covariances(
-        covariance_type,
-        reg,
-        nk,
-        means,
-        sum_sq_diff=sum_sq_diff,
-        xtx=xtx,
-        n_total=n_total,
-        centered_full_cov=centered_full_cov,
-    )
-    precisions_cholesky = cholesky_precision(covars, covariance_type)  # type: ignore[arg-type]
-    return priors, means, precisions_cholesky
+        moments = _Moments(centers, covariance_type)
+        for _, _, x in prepared.iter_chunks(chunk_size):
+            moments.add_assigned(x, centroid_distances(x, centers).argmin(dim=1))
+        priors, means, covars = moments.finalize(collective, reg, update_means=init_means is not None)
+    return priors, means, cholesky_precision(covars, covariance_type)
 
 
 @torch.no_grad()
@@ -276,7 +156,7 @@ def fit_gmm(
     prepared: PreparedData,
     *,
     num_components: int,
-    covariance_type: str,
+    covariance_type: CovarianceType,
     init_strategy: str,
     init_means: torch.Tensor | None,
     convergence_tolerance: float,
@@ -288,92 +168,42 @@ def fit_gmm(
     return_labels: bool = False,
     collective: Collective | None = None,
 ) -> tuple[GaussianMixtureModel, bool, int, float, torch.Tensor | None]:
-    """Fit a :class:`GaussianMixtureModel` using the unified pure-PyTorch single-pass EM engine."""
+    """Fit a mixture with one pass over the local data per EM iteration."""
     coll = collective or Collective.single()
-    device = prepared.device
-    dtype = prepared.dtype
-    eps = 10.0 * torch.finfo(dtype).eps
-    n_local = prepared.n_samples
-    d = prepared.n_features
-    k = num_components
-    chunk_size = prepared.resolve_chunk_size(batch_size)
-    acc_dtype = torch.float64 if device.type != "mps" else dtype
-
-    n_total_t = coll.all_reduce_sum(torch.tensor(float(n_local), device=device, dtype=acc_dtype))
-    n_total = float(n_total_t.item())
-
-    priors, means, precisions_cholesky = _init_gmm_params(
-        prepared=prepared,
-        k=k,
-        covariance_type=covariance_type,
-        init_strategy=init_strategy,
-        init_means=init_means,
-        reg=covariance_regularization,
-        chunk_size=chunk_size,
-        kmeans_max_epochs=kmeans_max_epochs,
-        n_total=n_total,
-        collective=coll,
+    chunk_size = prepared.resolve_chunk_size(batch_size, num_components)
+    acc_dtype = torch.float64 if prepared.device.type != "mps" else prepared.dtype
+    count = torch.tensor(prepared.n_samples, device=prepared.device, dtype=acc_dtype)
+    n_total = coll.all_reduce_sum(count)
+    priors, means, precisions = _init_gmm_params(
+        prepared,
+        num_components,
+        covariance_type,
+        init_strategy,
+        init_means,
+        covariance_regularization,
+        chunk_size,
+        kmeans_max_epochs,
+        coll,
     )
-
-    x2_full = prepared.ensure_x2() if covariance_type in ("diag", "spherical") else None
-    x_norm2_full = prepared.ensure_x_norm2(chunk_size) if covariance_type == "spherical" else None
-    xtx = prepared.ensure_xtx(chunk_size, collective=coll) if covariance_type == "tied" else None
-
+    squared = prepared.ensure_x2() if covariance_type in ("diag", "spherical") else None
     prev_nll = float("inf")
-    nll = float("inf")
     converged = False
     num_iter = 0
-
-    pbar = make_progress_bar(max_epochs, desc="GaussianMixture", enabled=enable_progress_bar, collective=coll)
+    pbar = make_progress_bar(max_epochs, desc="GaussianMixture", enabled=enable_progress_bar, rank=coll.rank)
     try:
-        for it in range(max_epochs):
-            num_iter = it + 1
-            log_priors = priors.clamp_min(1e-30).log()
-            old_means = means
+        for num_iter in range(1, max_epochs + 1):
+            use_expansion = _can_expand(means, precisions, covariance_type)
+            moments = _Moments(means, covariance_type, use_expansion=use_expansion)
+            log_priors = priors.log()
+            nll_sum = torch.zeros((), device=prepared.device, dtype=acc_dtype)
+            for start, end, x in prepared.iter_chunks(chunk_size):
+                x2 = squared[start:end] if squared is not None else None
+                log_joint = jit_log_normal(x, means, precisions, covariance_type, use_expansion, x2) + log_priors
+                log_prob = torch.logsumexp(log_joint, dim=1, keepdim=True)
+                nll_sum.sub_(log_prob.sum(dtype=acc_dtype))
+                moments.add_weighted(x, (log_joint - log_prob).exp(), x2)
 
-            nk = torch.zeros(k, device=device, dtype=dtype)
-            sum_x = torch.zeros((k, d), device=device, dtype=dtype)
-            sum_x2 = (
-                torch.zeros((k, d), device=device, dtype=dtype) if covariance_type in ("diag", "spherical") else None
-            )
-            centered_full_cov = (
-                torch.zeros((k, d, d), device=device, dtype=dtype) if covariance_type == "full" else None
-            )
-            nll_sum = torch.zeros((), device=device, dtype=acc_dtype)
-
-            for start, end, x_c in prepared.iter_chunks(chunk_size):
-                x2_c = x2_full[start:end] if x2_full is not None else None
-                xn2_c = x_norm2_full[start:end] if x_norm2_full is not None else None
-                log_prob_comp = _log_normal(x_c, x2_c, xn2_c, old_means, precisions_cholesky, covariance_type)
-                log_resp = log_prob_comp + log_priors
-                log_prob = torch.logsumexp(log_resp, dim=1, keepdim=True)
-                nll_sum.add_((-log_prob).sum(dtype=acc_dtype))
-                resp = (log_resp - log_prob).exp()
-
-                nk.add_(resp.sum(dim=0))
-                sum_x.addmm_(resp.t(), x_c)
-                if covariance_type in ("diag", "spherical"):
-                    assert sum_x2 is not None
-                    x_sq = x2_c if x2_c is not None else x_c.square()
-                    sum_x2.addmm_(resp.t(), x_sq)
-                elif covariance_type == "full":
-                    assert centered_full_cov is not None
-                    diff = torch.empty_like(x_c)
-                    buf = torch.empty_like(x_c)
-                    for i in range(k):
-                        torch.sub(x_c, old_means[i], out=diff)
-                        torch.mul(diff, resp[:, i : i + 1], out=buf)
-                        centered_full_cov[i].addmm_(buf.t(), diff)
-
-            coll.all_reduce_sum(nk)
-            coll.all_reduce_sum(sum_x)
-            if sum_x2 is not None:
-                coll.all_reduce_sum(sum_x2)
-            if centered_full_cov is not None:
-                coll.all_reduce_sum(centered_full_cov)
-            coll.all_reduce_sum(nll_sum)
-
-            nll = float((nll_sum / n_total).item())
+            nll = float((coll.all_reduce_sum(nll_sum) / n_total).item())
             if not math.isfinite(nll):
                 warnings.warn(
                     f"GaussianMixture encountered non-finite NLL ({nll}) at iteration {num_iter}; stopping early.",
@@ -381,34 +211,9 @@ def fit_gmm(
                     stacklevel=2,
                 )
                 break
-
-            valid = nk > eps
-            nk_safe = nk.clamp_min(eps)
-            priors = nk_safe / nk_safe.sum()
-            means = old_means.clone()
-            if valid.any():
-                means[valid] = sum_x[valid] / nk[valid].unsqueeze(1)
-            if covariance_type == "full":
-                assert centered_full_cov is not None
-                if valid.any():
-                    delta = means[valid] - old_means[valid]
-                    centered_full_cov[valid] = centered_full_cov[valid] - nk[valid].view(-1, 1, 1) * (
-                        delta.unsqueeze(2) * delta.unsqueeze(1)
-                    )
-
-            covars = _finalize_covariances(
-                covariance_type,
-                covariance_regularization,
-                nk,
-                means,
-                sum_x2=sum_x2,
-                xtx=xtx,
-                n_total=n_total,
-                centered_full_cov=centered_full_cov,
-            )
-            precisions_cholesky = cholesky_precision(covars, covariance_type)  # type: ignore[arg-type]
+            priors, means, covars = moments.finalize(coll, covariance_regularization)
+            precisions = cholesky_precision(covars, covariance_type)
             pbar.update(1, nll=nll)
-
             if convergence_tolerance > 0 and prev_nll - nll < convergence_tolerance:
                 converged = True
                 break
@@ -416,23 +221,23 @@ def fit_gmm(
     finally:
         pbar.close()
 
-    labels: torch.Tensor | None = None
-    if return_labels and not coll.is_distributed:
-        labels = predict_labels(prepared, priors, means, precisions_cholesky, covariance_type, chunk_size)
+    # Score the parameters after the final M-step and reuse this pass for fit_predict.
+    labels = torch.empty(prepared.n_samples, dtype=torch.int64) if return_labels and not coll.is_distributed else None
+    nll_sum = torch.zeros((), device=prepared.device, dtype=acc_dtype)
+    log_priors = priors.log()
+    for start, end, x in prepared.iter_chunks(chunk_size):
+        log_joint = log_normal(x, means, precisions, covariance_type) + log_priors
+        nll_sum.sub_(log_joint.logsumexp(dim=1).sum(dtype=acc_dtype))
+        if labels is not None:
+            labels[start:end] = log_joint.argmax(dim=1).cpu()
+    nll = float((coll.all_reduce_sum(nll_sum) / n_total).item())
 
-    config = GaussianMixtureModelConfig(
-        num_components=k,
-        num_features=d,
-        covariance_type=covariance_type,  # type: ignore[arg-type]
-    )
+    config = GaussianMixtureModelConfig(num_components, prepared.n_features, covariance_type)
     with torch.random.fork_rng(devices=[]):
-        model = GaussianMixtureModel(config)
-    if dtype != model.means.dtype:
-        model = model.to(dtype=dtype)
-    model.component_probs.copy_(priors.to("cpu"))
-    model.means.copy_(means.to("cpu"))
-    model.precisions_cholesky.copy_(precisions_cholesky.to("cpu"))
-
+        model = GaussianMixtureModel(config).to(dtype=prepared.dtype)
+    model.component_probs.copy_(priors)
+    model.means.copy_(means)
+    model.precisions_cholesky.copy_(precisions)
     return model, converged, num_iter, nll, labels
 
 
@@ -442,25 +247,15 @@ def predict_labels(
     priors: torch.Tensor,
     means: torch.Tensor,
     precisions_cholesky: torch.Tensor,
-    covariance_type: str,
+    covariance_type: CovarianceType,
     chunk_size: int,
 ) -> torch.Tensor:
-    """Predict most likely component indices as a CPU ``torch.int64`` tensor."""
-    n = prepared.n_samples
-    log_priors = priors.clamp_min(1e-30).log()
-    x2_full = prepared.x2 if covariance_type in ("diag", "spherical") else None
-    x_norm2_full = prepared.x_norm2 if covariance_type == "spherical" else None
-
-    if prepared.on_device and chunk_size >= n:
-        log_prob_comp = _log_normal(prepared.tensor, x2_full, x_norm2_full, means, precisions_cholesky, covariance_type)
-        return (log_prob_comp + log_priors).argmax(dim=1).cpu()
-
-    out = torch.empty(n, dtype=torch.int64)
-    for start, end, x_c in prepared.iter_chunks(chunk_size):
-        x2_c = x2_full[start:end] if x2_full is not None else None
-        xn2_c = x_norm2_full[start:end] if x_norm2_full is not None else None
-        log_prob_comp = _log_normal(x_c, x2_c, xn2_c, means, precisions_cholesky, covariance_type)
-        out[start:end] = (log_prob_comp + log_priors).argmax(dim=1).cpu()
+    """Predict most likely component indices as a CPU int64 tensor."""
+    out = torch.empty(prepared.n_samples, dtype=torch.int64)
+    log_priors = priors.log()
+    for start, end, x in prepared.iter_chunks(chunk_size):
+        log_joint = log_normal(x, means, precisions_cholesky, covariance_type) + log_priors
+        out[start:end] = log_joint.argmax(dim=1).cpu()
     return out
 
 
@@ -473,34 +268,21 @@ def predict_proba_and_nll(
     need_proba: bool = True,
     need_nll: bool = True,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Compute assignment probabilities and/or per-sample NLL on ``prepared.device``."""
-    device = prepared.device
-    dtype = prepared.dtype
+    """Compute assignment probabilities and/or per-sample NLL on the target device."""
     n = prepared.n_samples
     k = model.config.num_components
-    covariance_type = model.config.covariance_type
-
-    priors = model.component_probs.to(device=device, dtype=dtype)
-    means = model.means.to(device=device, dtype=dtype)
-    precisions_cholesky = model.precisions_cholesky.to(device=device, dtype=dtype)
-    log_priors = priors.clamp_min(1e-30).log()
-    x2_full = prepared.x2 if covariance_type in ("diag", "spherical") else None
-    x_norm2_full = prepared.x_norm2 if covariance_type == "spherical" else None
-
-    probs_out = torch.empty((n, k), dtype=dtype) if need_proba else None
-    nll_out = torch.empty(n, dtype=dtype) if need_nll else None
-
-    for start, end, x_c in prepared.iter_chunks(chunk_size):
-        x2_c = x2_full[start:end] if x2_full is not None else None
-        xn2_c = x_norm2_full[start:end] if x_norm2_full is not None else None
-        log_prob_comp = _log_normal(x_c, x2_c, xn2_c, means, precisions_cholesky, covariance_type)
-        log_resp = log_prob_comp + log_priors
-        log_prob = torch.logsumexp(log_resp, dim=1, keepdim=True)
+    log_priors = model.component_probs.to(prepared.device, prepared.dtype).log()
+    means = model.means.to(prepared.device, prepared.dtype)
+    precisions = model.precisions_cholesky.to(prepared.device, prepared.dtype)
+    probs_out = torch.empty((n, k), dtype=prepared.dtype) if need_proba else None
+    nll_out = torch.empty(n, dtype=prepared.dtype) if need_nll else None
+    for start, end, x in prepared.iter_chunks(chunk_size):
+        log_joint = log_normal(x, means, precisions, model.config.covariance_type) + log_priors
+        log_prob = log_joint.logsumexp(dim=1, keepdim=True)
         if probs_out is not None:
-            probs_out[start:end] = (log_resp - log_prob).exp().cpu()
+            probs_out[start:end] = (log_joint - log_prob).exp().cpu()
         if nll_out is not None:
-            nll_out[start:end] = (-log_prob.squeeze(1)).cpu()
-
+            nll_out[start:end] = -log_prob.squeeze(1).cpu()
     return probs_out, nll_out
 
 
@@ -508,36 +290,10 @@ def estimate_gaussian_covariances(
     data: torch.Tensor,
     responsibilities: torch.Tensor,
     means: torch.Tensor,
-    covariance_type: str,
+    covariance_type: CovarianceType,
     reg: float = 1e-6,
 ) -> torch.Tensor:
-    """Compute component covariances from ``data``, ``responsibilities``, and ``means``."""
-    k, d = means.shape
-    device = data.device
-    dtype = data.dtype
-    nk = responsibilities.sum(dim=0)
-
-    sum_x2: torch.Tensor | None = None
-    xtx: torch.Tensor | None = None
-    centered_full_cov: torch.Tensor | None = None
-
-    if covariance_type in ("diag", "spherical"):
-        sum_x2 = responsibilities.t().matmul(data.square())
-    elif covariance_type == "tied":
-        xtx = data.t().matmul(data)
-    else:
-        centered_full_cov = torch.empty((k, d, d), device=device, dtype=dtype)
-        for i in range(k):
-            diff = data - means[i]
-            centered_full_cov[i] = (diff * responsibilities[:, i : i + 1]).t().matmul(diff)
-
-    return _finalize_covariances(
-        covariance_type,
-        reg,
-        nk,
-        means,
-        sum_x2=sum_x2,
-        xtx=xtx,
-        n_total=float(data.size(0)),
-        centered_full_cov=centered_full_cov,
-    )
+    """Compute covariance about the supplied component means."""
+    moments = _Moments(means, covariance_type)
+    moments.add_weighted(data, responsibilities)
+    return moments.finalize(Collective.single(), reg, update_means=False)[2]

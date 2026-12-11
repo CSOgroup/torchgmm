@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import torch
 
-from torchgmm.base.runtime import Collective, PreparedData, make_progress_bar
+from torchgmm.base.data import PreparedData
+from torchgmm.base.distributed import Collective
+from torchgmm.base.runtime import make_progress_bar
 
-from .model import KMeansModel, KMeansModelConfig
+from .model import KMeansModel, KMeansModelConfig, centroid_distances
 
 
 def _sample_rank_and_broadcast(
@@ -99,18 +101,12 @@ def kmeans_plus_plus_init(
     if k == 1:
         return centroids
 
-    x_norm2 = prepared.ensure_x_norm2(chunk_size)
     min_dist2 = torch.full((n_local,), float("inf"), device=device, dtype=dtype)
 
     def _update_min_dist2(centroid: torch.Tensor) -> None:
-        c_norm2 = (centroid * centroid).sum()
-        if prepared.on_device and chunk_size >= n_local:
-            d2 = (x_norm2 + c_norm2 - 2.0 * (prepared.tensor @ centroid)).clamp_min_(0.0)
-            torch.minimum(min_dist2, d2, out=min_dist2)
-        else:
-            for start, end, x_c in prepared.iter_chunks(chunk_size):
-                d2 = (x_norm2[start:end] + c_norm2 - 2.0 * (x_c @ centroid)).clamp_min_(0.0)
-                torch.minimum(min_dist2[start:end], d2, out=min_dist2[start:end])
+        for start, end, x_c in prepared.iter_chunks(chunk_size):
+            d2 = (x_c - centroid).square_().sum(dim=1)
+            torch.minimum(min_dist2[start:end], d2, out=min_dist2[start:end])
 
     _update_min_dist2(centroids[0])
 
@@ -152,66 +148,54 @@ def kmeans_lloyd(
     convergence_tolerance: float = 1e-4,
     collective: Collective | None = None,
     enable_progress_bar: bool = False,
-) -> tuple[torch.Tensor, int, bool, float]:
-    """Run Lloyd's algorithm across single or multiple ranks and return ``(centroids, num_iter, converged, inertia)``."""
+) -> tuple[torch.Tensor, int, bool]:
+    """Run Lloyd's algorithm across single or multiple ranks."""
     coll = collective or Collective.single()
     k = centroids.shape[0]
     device = prepared.device
-    dtype = prepared.dtype
     if max_epochs <= 0:
-        return centroids, 0, False, float("nan")
+        return centroids, 0, False
 
     tol = (
         convergence_tolerance * prepared.ensure_feature_var_mean(chunk_size, collective=coll)
         if convergence_tolerance != 0
         else 0.0
     )
-    x_norm2 = prepared.ensure_x_norm2(chunk_size)
-    acc_dtype = torch.float64 if device.type != "mps" else dtype
-    n_total_t = coll.all_reduce_sum(torch.tensor(float(prepared.n_samples), device=device, dtype=acc_dtype))
-    n_total = float(n_total_t.item())
-
+    origin = prepared.ensure_x_mean(chunk_size, coll)
     num_iter = 0
     converged = False
-    inertia = float("nan")
 
-    pbar = make_progress_bar(max_epochs, desc="KMeans", enabled=enable_progress_bar, collective=coll)
+    pbar = make_progress_bar(max_epochs, desc="KMeans", enabled=enable_progress_bar, rank=coll.rank)
     try:
         for it in range(max_epochs):
             num_iter = it + 1
-            c_norm2 = (centroids * centroids).sum(dim=1).unsqueeze(0)
+            # Center before expanding distances so translating the dataset does not
+            # erase the differences between centroids. The row norm cancels in argmin.
+            centers = centroids - origin
+            norm2 = centers.square().sum(dim=1)
             counts = torch.zeros(k, device=device, dtype=torch.int64)
             sums = torch.zeros_like(centroids)
-            inertia_sum = torch.zeros((), device=device, dtype=acc_dtype)
 
-            for start, end, x_c in prepared.iter_chunks(chunk_size):
-                dists_shifted = c_norm2 - 2.0 * (x_c @ centroids.t())
-                min_vals, assign = dists_shifted.min(dim=1)
-                min_dist2 = (min_vals + x_norm2[start:end]).clamp_min_(0.0)
-                inertia_sum.add_(min_dist2.sum(dtype=acc_dtype))
+            for _, _, x_c in prepared.iter_chunks(chunk_size):
+                assign = torch.addmm(norm2, x_c - origin, centers.t(), alpha=-2).argmin(dim=1)
+                residual = x_c - centroids.index_select(0, assign)
                 counts.add_(torch.bincount(assign, minlength=k))
-                sums.index_add_(0, assign, x_c)
+                sums.index_add_(0, assign, residual)
 
             coll.all_reduce_sum(counts)
             coll.all_reduce_sum(sums)
-            coll.all_reduce_sum(inertia_sum)
-
-            inertia = float((inertia_sum / n_total).item())
-            non_empty = counts > 0
-            new_centroids = centroids.clone()
-            if non_empty.any():
-                new_centroids[non_empty] = sums[non_empty] / counts[non_empty].to(dtype).unsqueeze(1)
+            new_centroids = centroids + sums / counts.clamp_min(1).unsqueeze(1)
 
             shift = float(torch.linalg.norm(new_centroids - centroids).item())
             centroids = new_centroids
-            pbar.update(1, inertia=inertia)
+            pbar.update(1, shift=shift)
             if convergence_tolerance > 0 and shift <= tol:
                 converged = True
                 break
     finally:
         pbar.close()
 
-    return centroids, num_iter, converged, inertia
+    return centroids, num_iter, converged
 
 
 @torch.no_grad()
@@ -228,14 +212,14 @@ def fit_kmeans(
 ) -> tuple[KMeansModel, bool, int, float]:
     """Fit a :class:`KMeansModel` using the unified pure-PyTorch engine."""
     coll = collective or Collective.single()
-    chunk_size = prepared.resolve_chunk_size(batch_size)
+    chunk_size = prepared.resolve_chunk_size(batch_size, num_clusters)
 
     if init_strategy == "random":
         centroids = kmeans_random_init(prepared, num_clusters, collective=coll)
     else:
         centroids = kmeans_plus_plus_init(prepared, num_clusters, chunk_size, collective=coll)
 
-    centroids, num_iter, converged, inertia = kmeans_lloyd(
+    centroids, num_iter, converged = kmeans_lloyd(
         prepared=prepared,
         centroids=centroids,
         chunk_size=chunk_size,
@@ -244,6 +228,18 @@ def fit_kmeans(
         collective=coll,
         enable_progress_bar=enable_progress_bar,
     )
+
+    # GMM initialization only needs the centers. Compute standalone inertia on
+    # the final centers, once, including contributions from uneven shards.
+    inertia = float("nan")
+    if num_iter:
+        acc_dtype = torch.float64 if prepared.device.type != "mps" else prepared.dtype
+        total = torch.zeros((), device=prepared.device, dtype=acc_dtype)
+        for _, _, x in prepared.iter_chunks(chunk_size):
+            distances = centroid_distances(x, centroids)
+            total.add_(distances.amin(dim=1).square().sum(dtype=acc_dtype))
+        count = torch.tensor(prepared.n_samples, device=prepared.device, dtype=acc_dtype)
+        inertia = float((coll.all_reduce_sum(total) / coll.all_reduce_sum(count)).item())
 
     config = KMeansModelConfig(num_clusters=num_clusters, num_features=prepared.n_features)
     with torch.random.fork_rng(devices=[]):
@@ -268,24 +264,14 @@ def predict_kmeans(
     centroids = model.centroids.to(device=device, dtype=dtype)
     k = centroids.shape[0]
 
-    if target == "distances":
-        out = torch.empty((n, k), dtype=dtype)
-        for start, end, x_c in prepared.iter_chunks(chunk_size):
-            out[start:end] = torch.cdist(x_c, centroids).cpu()
-        return out
-
-    c_norm2 = (centroids * centroids).sum(dim=1).unsqueeze(0)
-    if target == "assignments":
-        out = torch.empty(n, dtype=torch.int64)
-        for start, end, x_c in prepared.iter_chunks(chunk_size):
-            dists = c_norm2 - 2.0 * (x_c @ centroids.t())
-            out[start:end] = dists.argmin(dim=1).cpu()
-        return out
-
-    # target == "inertias"
-    x_norm2 = prepared.ensure_x_norm2(chunk_size)
-    out = torch.empty(n, dtype=dtype)
+    shape = (n, k) if target == "distances" else (n,)
+    out = torch.empty(shape, dtype=torch.int64 if target == "assignments" else dtype)
     for start, end, x_c in prepared.iter_chunks(chunk_size):
-        min_vals = (c_norm2 - 2.0 * (x_c @ centroids.t())).min(dim=1).values
-        out[start:end] = (min_vals + x_norm2[start:end]).clamp_min_(0.0).cpu()
+        distances = centroid_distances(x_c, centroids)
+        if target == "assignments":
+            out[start:end] = distances.argmin(dim=1).cpu()
+        elif target == "inertias":
+            out[start:end] = distances.amin(dim=1).square().cpu()
+        else:
+            out[start:end] = distances.cpu()
     return out

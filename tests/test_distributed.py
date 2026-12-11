@@ -26,6 +26,7 @@ generator = torch.Generator().manual_seed(0)
 means = torch.tensor([[-5.0, 0.0], [5.0, 0.0], [0.0, 5.0]])
 # An odd number of datapoints such that the data cannot be split evenly across processes
 data = torch.cat([torch.randn(1001, 2, generator=generator) + m for m in means])
+numpy_view = data.numpy()
 params = {"accelerator": "cpu", "devices": 2, "strategy": strategy, "enable_progress_bar": False}
 
 torch.manual_seed(0)
@@ -39,8 +40,13 @@ elif estimator_name == "kmeans":
     estimator = KMeans(3, batch_size=batch_size, trainer_params=params).fit(data)
     result = {"centers": estimator.model_.centroids.tolist(), "score": estimator.inertia_}
 else:
-    estimator = GaussianMixture(3, covariance_type=cov_type, batch_size=batch_size, trainer_params=params).fit(data)
+    initial = means if strategy == "ddp_spawn" else None
+    estimator = GaussianMixture(3, covariance_type=cov_type, batch_size=batch_size, trainer_params=params, init_means=initial).fit(data)
     result = {"centers": estimator.model_.means.tolist(), "score": estimator.nll_}
+if strategy == "ddp_spawn":
+    assert not data.is_shared()
+    assert not means.is_shared()
+    assert data.data_ptr() == numpy_view.ctypes.data
 result.update(converged=estimator.converged_, num_iter=estimator.num_iter_)
 print("RESULT " + json.dumps(result))
 """
@@ -115,3 +121,9 @@ def test_gmm_ddp_full_and_spawn():
     assert distributed["converged"]
     assert torch.allclose(_sorted(torch.tensor(distributed["centers"])), _sorted(single.model_.means), atol=1e-2)
     assert math.isclose(distributed["score"], single.nll_, rel_tol=1e-3)
+
+
+def test_uninitialized_torchrun_warns(monkeypatch):
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    with pytest.warns(RuntimeWarning, match="init_process_group"):
+        KMeans(2, accelerator="cpu").fit(_data())

@@ -18,6 +18,11 @@ class ConfigurableBaseEstimator(BaseEstimator, Generic[M]):
 
     model_: M
 
+    @property
+    def persistent_attributes(self) -> list[str]:
+        # Store the module separately. Initialization-only fits may lack optional metrics.
+        return [name for name in super().persistent_attributes if name != "model_" and name in vars(self)]
+
     def save_attributes(self, path: Path) -> None:
         # First, store simple attributes
         super().save_attributes(path)

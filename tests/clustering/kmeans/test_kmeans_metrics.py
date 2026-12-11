@@ -1,7 +1,8 @@
 # pylint: disable=missing-function-docstring
 import torch
 
-from torchgmm.base.runtime import Collective, PreparedData
+from torchgmm.base.data import PreparedData
+from torchgmm.base.distributed import Collective
 from torchgmm.clustering.kmeans.engine import _sample_rank_and_broadcast, kmeans_plus_plus_init
 
 

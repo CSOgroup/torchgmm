@@ -96,6 +96,11 @@ def test_identical_rows_converges_and_refit_resets_inertia(tmp_path):
     # Refitting with max_epochs=0 must not leave stale inertia_
     km.set_params({"max_epochs": 0}).fit(data)
     assert "inertia_" not in km.__dict__
+    km.save(tmp_path / "zero_epochs")
+    reloaded = KMeans.load(tmp_path / "zero_epochs")
+    assert torch.equal(reloaded.model_.centroids, km.model_.centroids)
+    assert reloaded.num_iter_ == 0
+    assert "inertia_" not in reloaded.__dict__
 
     # Float64 save/load preserves dtype
     data64 = torch.randn(100, 3, dtype=torch.float64)
@@ -103,3 +108,14 @@ def test_identical_rows_converges_and_refit_resets_inertia(tmp_path):
     km64.save(tmp_path)
     loaded = KMeans.load(tmp_path)
     assert loaded.model_.centroids.dtype == torch.float64
+
+
+@pytest.mark.parametrize("batch_size", [None, 3])
+def test_offset_distances_and_inertia(batch_size):
+    data = torch.tensor([[10001.0], [10002.0], [10010.0], [10011.0]]).repeat(10, 1)
+    torch.manual_seed(0)
+    km = KMeans(2, accelerator="cpu", batch_size=batch_size).fit(data)
+    assert km.score(data) == pytest.approx(0.25)
+    assert km.inertia_ == pytest.approx(0.25)
+    assert torch.all(km.transform(data).amin(dim=1) == 0.5)
+    assert torch.equal(km.predict(data), km.model_(data)[1])
