@@ -9,33 +9,41 @@ def jit_log_normal(
     means: torch.Tensor,
     precisions_cholesky: torch.Tensor,
     covariance_type: str,
+    use_expansion: bool = False,
+    x2: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if covariance_type == "full":
-        # Precision shape is `[num_components, dim, dim]`.
-        log_prob = x.new_empty((x.size(0), means.size(0)))
-        # We loop here to not blow up the size of intermediate matrices
-        for k, (mu, prec_chol) in enumerate(zip(means, precisions_cholesky, strict=False)):
-            inner = x.matmul(prec_chol) - mu.matmul(prec_chol)
-            log_prob[:, k] = inner.square().sum(1)
-    elif covariance_type == "tied":
-        # Precision shape is `[dim, dim]`.
-        a = x.matmul(precisions_cholesky)  # [N, D]
-        b = means.matmul(precisions_cholesky)  # [K, D]
-        log_prob = (a.unsqueeze(1) - b).square().sum(-1)
+    # The fit loop can reuse matrix products when component locations are
+    # small in standard deviation units. Otherwise, subtract before scaling.
+    if use_expansion and covariance_type in ("diag", "spherical"):
+        precision = precisions_cholesky.square()
+        if covariance_type == "spherical":
+            precision = precision[:, None].expand_as(means)
+        weighted_means = means * precision
+        squared = x.square() if x2 is None else x2
+        log_prob = (means * weighted_means).sum(dim=1) + squared.matmul(precision.t())
+        log_prob = torch.addmm(log_prob, x, weighted_means.t(), alpha=-2).clamp_min_(0.0)
+    elif (
+        use_expansion
+        and covariance_type == "full"
+        and x.numel() * means.size(0) * x.element_size() <= 128 * 1024 * 1024
+    ):
+        # Project all components in one matrix multiplication with bounded workspace.
+        k, d = means.size()
+        factors = precisions_cholesky.permute(1, 0, 2).reshape(d, k * d)
+        projected = x.matmul(factors).reshape(x.size(0), k, d)
+        projected.sub_(torch.bmm(means.unsqueeze(1), precisions_cholesky).squeeze(1))
+        log_prob = projected.square_().sum(dim=-1)
     else:
-        precisions = precisions_cholesky.square()
-        if covariance_type == "diag":
-            # Precision shape is `[num_components, dim]`.
-            x_prob = torch.matmul(x * x, precisions.t())
-            m_prob = torch.einsum("ij,ij,ij->i", means, means, precisions)
-            xm_prob = torch.matmul(x, (means * precisions).t())
-        else:  # covariance_type == "spherical"
-            # Precision shape is `[num_components]`
-            x_prob = torch.ger(torch.einsum("ij,ij->i", x, x), precisions)
-            m_prob = torch.einsum("ij,ij->i", means, means) * precisions
-            xm_prob = torch.matmul(x, means.t() * precisions)
-
-        log_prob = x_prob - 2 * xm_prob + m_prob
+        log_prob = x.new_empty((x.size(0), means.size(0)))
+        for i in range(means.size(0)):
+            residual = x - means[i]
+            if covariance_type == "full":
+                whitened = residual.matmul(precisions_cholesky[i])
+            elif covariance_type == "tied":
+                whitened = residual.matmul(precisions_cholesky)
+            else:
+                whitened = residual * precisions_cholesky[i]
+            log_prob[:, i] = whitened.square().sum(dim=1)
 
     num_features = x.size(1)
     logdet = _cholesky_logdet(num_features, precisions_cholesky, covariance_type)

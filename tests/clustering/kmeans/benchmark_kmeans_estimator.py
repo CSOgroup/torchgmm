@@ -1,7 +1,7 @@
 # pylint: disable=missing-function-docstring
 
+import numpy as np
 import pytest
-import pytorch_lightning as pl
 import torch
 from pytest_benchmark.fixture import BenchmarkFixture  # type: ignore
 from sklearn.cluster import KMeans as SklearnKMeans  # type: ignore
@@ -31,7 +31,8 @@ def test_sklearn(
     num_centroids: int,
     init_strategy: str,
 ):
-    pl.seed_everything(0)
+    torch.manual_seed(0)
+    np.random.seed(0)
     data, _ = sample_gmm(num_datapoints, num_features, num_centroids, "spherical")
 
     estimator = SklearnKMeans(
@@ -70,7 +71,8 @@ def test_torchgmm(
     num_centroids: int,
     init_strategy: KMeansInitStrategy,
 ):
-    pl.seed_everything(0)
+    torch.manual_seed(0)
+    np.random.seed(0)
     data, _ = sample_gmm(num_datapoints, num_features, num_centroids, "spherical")
 
     estimator = KMeans(
@@ -113,7 +115,8 @@ def test_torchgmm_gpu(
     # Initialize GPU
     torch.empty(1, device="cuda:0")
 
-    pl.seed_everything(0)
+    torch.manual_seed(0)
+    np.random.seed(0)
     data, _ = sample_gmm(num_datapoints, num_features, num_centroids, "spherical")
 
     estimator = KMeans(

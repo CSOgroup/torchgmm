@@ -1,25 +1,18 @@
 from __future__ import annotations
 
-import logging
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import torch
 
 from torchgmm.base import ConfigurableBaseEstimator
-from torchgmm.base.data import DataLoader, TensorLike, collate_tensor, dataset_from_tensors
+from torchgmm.base.data import PreparedData, TensorLike
+from torchgmm.base.distributed import run_with_runtime
 from torchgmm.base.estimator import PredictorMixin, TransformerMixin
 
-from .lightning_module import (
-    FeatureVarianceLightningModule,
-    KMeansLightningModule,
-    KmeansPlusPlusInitLightningModule,
-    KmeansRandomInitLightningModule,
-)
-from .model import KMeansModel, KMeansModelConfig
+from .engine import fit_kmeans, predict_kmeans
+from .model import KMeansModel
 from .types import KMeansInitStrategy
-
-logger = logging.getLogger(__name__)
 
 
 class KMeans(
@@ -28,18 +21,16 @@ class KMeans(
     PredictorMixin[TensorLike, torch.Tensor],
 ):
     """
-    Model for clustering data into a predefined number of clusters. More information on K-means
-    clustering is available on `Wikipedia <https://en.wikipedia.org/wiki/K-means_clustering>`_.
+    Model for clustering data into a predefined number of clusters via Lloyd's algorithm.
+
+    Supports single CPU, single GPU, MPS, and multi-device DDP execution directly in PyTorch.
+    Hardware and execution options can be passed either as direct keyword arguments
+    (``accelerator``, ``devices``, ``max_epochs``, ``precision``, ``strategy``,
+    ``enable_progress_bar``) or via a legacy ``trainer_params`` dictionary.
 
     See Also
     --------
-        .. currentmodule:: torchgmm.clustering.kmeans
-        .. autosummary::
-            :nosignatures:
-            :template: classes/pytorch_module.rst
-
-            KMeansModel
-            KMeansModelConfig
+        :class:`KMeansModel`, :class:`KMeansModelConfig`
     """
 
     #: The fitted PyTorch module with all estimated parameters.
@@ -58,211 +49,75 @@ class KMeans(
         init_strategy: KMeansInitStrategy = "kmeans++",
         convergence_tolerance: float = 1e-4,
         batch_size: int | None = None,
+        max_epochs: int | None = None,
+        accelerator: str | torch.device | None = None,
+        devices: int | list[int] | str | None = None,
+        precision: int | str | torch.dtype | None = None,
+        strategy: str | None = None,
+        enable_progress_bar: bool | None = None,
         trainer_params: dict[str, Any] | None = None,
     ):
-        """
-        Args:
-            num_clusters: The number of clusters.
-            init_strategy: The strategy for initializing centroids.
-            convergence_tolerance: Training is conducted until the Frobenius norm of the change
-                between cluster centroids falls below this threshold. The tolerance is multiplied
-                by the average variance of the features.
-            batch_size: The batch size to use when fitting the model. If not provided, the full
-                data will be used as a single batch. Set this if the full data does not fit into
-                memory.
-            trainer_params: Initialization parameters to use when initializing a PyTorch Lightning
-                trainer. By default, it disables various stdout logs unless TorchGMM is configured to
-                do verbose logging. Checkpointing and logging are disabled regardless of the log
-                level. This estimator further sets the following overridable defaults:
-
-                - ``max_epochs=300``
-
-        Note:
-            The number of epochs passed to the initializer only define the number of optimization
-            epochs. Prior to that, initialization is run which may perform additional iterations
-            through the data.
-        """
         super().__init__(
             default_params={"max_epochs": 300},
             user_params=trainer_params,
         )
 
-        # Assign other properties
-        self.batch_size = batch_size
         self.num_clusters = num_clusters
         self.init_strategy = init_strategy
         self.convergence_tolerance = convergence_tolerance
+        self.batch_size = batch_size
+        self.max_epochs = max_epochs
+        self.accelerator = str(accelerator) if isinstance(accelerator, torch.device) else accelerator
+        self.devices = devices
+        self.precision = 64 if precision is torch.float64 else 32 if precision is torch.float32 else precision
+        self.strategy = strategy
+        self.enable_progress_bar = enable_progress_bar
 
-    def fit(self, data: TensorLike) -> KMeans:
-        """
-        Fits the KMeans model on the provided data by running Lloyd's algorithm.
-
-        Args:
-            data: The tabular data to fit on. The dimensionality of the KMeans model is
-                automatically inferred from this data.
-
-        Returns
-        -------
-            The fitted KMeans model.
-        """
-        if (data.dtype in [torch.float64, np.float64]) and (self.trainer_params.get("precision", 32) == 32):
-            raise ValueError(
-                "Data is of type float64. Transform it to float32 or use trainer_params={'precision': 64}."
-            )
-        # Initialize model
-        num_features = len(data[0])
-        config = KMeansModelConfig(
+    def fit(self, data: TensorLike | PreparedData) -> KMeans:
+        """Fit the K-Means model on ``data`` using Lloyd's algorithm."""
+        config = self.runtime_config(default_max_epochs=300)
+        model, converged, num_iter, inertia = run_with_runtime(
+            config,
+            data,
+            fit_kmeans,
             num_clusters=self.num_clusters,
-            num_features=num_features,
+            init_strategy=self.init_strategy,
+            convergence_tolerance=self.convergence_tolerance,
+            batch_size=self.batch_size,
+            max_epochs=config.max_epochs,
+            enable_progress_bar=config.enable_progress_bar,
         )
-        self.model_ = KMeansModel(config)
-
-        # Setup the data loading
-        loader = DataLoader(
-            dataset_from_tensors(data),
-            batch_size=self.batch_size or len(data),
-            collate_fn=collate_tensor,
-        )
-        is_batch_training = self._num_batches_per_epoch(loader) > 1
-
-        # First, initialize the centroids
-        if self.init_strategy == "random":
-            module = KmeansRandomInitLightningModule(self.model_)
-            num_epochs = 1
+        self.model_ = model
+        self.converged_ = converged
+        self.num_iter_ = num_iter
+        if not np.isnan(inertia):
+            self.inertia_ = inertia
         else:
-            module = KmeansPlusPlusInitLightningModule(
-                self.model_,
-                is_batch_training=is_batch_training,
-            )
-            num_epochs = 2 * config.num_clusters - 1
-
-        self.trainer(max_epochs=num_epochs, enable_progress_bar=False).fit(module, loader)
-
-        # Then, in order to find the right convergence tolerance, we need to compute the variance
-        # of the data.
-        if self.convergence_tolerance != 0:
-            variances = torch.empty(config.num_features)
-            module = FeatureVarianceLightningModule(variances)
-            self.trainer(max_epochs=2, enable_progress_bar=False).fit(module, loader)
-
-            # The module's buffer is replaced when moving it to another device (and only restored
-            # via the module's state dict when training in spawned/forked processes), so we need to
-            # read the variances from the module rather than from the tensor that was passed.
-            tolerance_multiplier = cast(float, module.variances.mean().item())
-            convergence_tolerance = self.convergence_tolerance * tolerance_multiplier
-        else:
-            convergence_tolerance = 0
-
-        # Then, we can fit the actual model. We need a new trainer for that
-        trainer = self.trainer()
-        module = KMeansLightningModule(
-            self.model_,
-            convergence_tolerance=convergence_tolerance,
-        )
-        trainer.fit(module, loader)
-
-        # Assign convergence properties
-        self.num_iter_ = int(module.fit_num_epochs.item())
-        self.converged_ = self.num_iter_ < cast(int, trainer.max_epochs)
-        if "inertia" in trainer.callback_metrics:
-            self.inertia_ = cast(float, trainer.callback_metrics["inertia"].item())
+            self.__dict__.pop("inertia_", None)
         return self
 
-    def predict(self, data: TensorLike) -> torch.Tensor:
-        """
-        Predicts the closest cluster for each item provided.
+    def _prepare_inference(self, data: TensorLike | PreparedData) -> tuple[PreparedData, int]:
+        config = self.runtime_config(default_max_epochs=300).single_device()
+        prepared = PreparedData.from_array(data, config.device_for_rank(0), config.dtype)
+        chunk_size = prepared.resolve_chunk_size(self.batch_size, self.num_clusters)
+        return prepared, chunk_size
 
-        Args:
-            data: The datapoints for which to predict the clusters.
+    def predict(self, data: TensorLike | PreparedData) -> torch.Tensor:
+        """Predict the closest cluster index for each datapoint."""
+        prepared, chunk_size = self._prepare_inference(data)
+        return predict_kmeans(prepared, self.model_, chunk_size, "assignments")
 
-        Returns
-        -------
-            Tensor of shape ``[num_datapoints]`` with the index of the closest cluster for each
-            datapoint.
+    def score(self, data: TensorLike | PreparedData) -> float:
+        """Compute the average inertia (mean squared distance to closest centroid)."""
+        prepared, chunk_size = self._prepare_inference(data)
+        return float(predict_kmeans(prepared, self.model_, chunk_size, "inertias").mean().item())
 
-        Attention:
-            When calling this function in a multi-process environment, each process receives only
-            a subset of the predictions. If you want to aggregate predictions, make sure to gather
-            the values returned from this method.
-        """
-        loader = DataLoader(
-            dataset_from_tensors(data),
-            batch_size=self.batch_size or len(data),
-            collate_fn=collate_tensor,
-        )
-        result = self.trainer().predict(KMeansLightningModule(self.model_, predict_target="assignments"), loader)
-        return torch.cat(cast(list[torch.Tensor], result))
+    def score_samples(self, data: TensorLike | PreparedData) -> torch.Tensor:
+        """Compute the inertia (squared distance to closest centroid) for each datapoint."""
+        prepared, chunk_size = self._prepare_inference(data)
+        return predict_kmeans(prepared, self.model_, chunk_size, "inertias")
 
-    def score(self, data: TensorLike) -> float:
-        """
-        Computes the average inertia of all the provided datapoints. That is, it computes the mean
-        squared distance to each datapoint's closest centroid.
-
-        Args:
-            data: The data for which to compute the average inertia.
-
-        Returns
-        -------
-            The average inertia.
-
-        Note:
-            See :meth:`score_samples` to obtain the inertia for individual sequences.
-        """
-        loader = DataLoader(
-            dataset_from_tensors(data),
-            batch_size=self.batch_size or len(data),
-            collate_fn=collate_tensor,
-        )
-        result = self.trainer().test(KMeansLightningModule(self.model_), loader, verbose=False)
-        return result[0]["inertia"]
-
-    def score_samples(self, data: TensorLike) -> torch.Tensor:
-        """
-        Computes the inertia for each of the the provided datapoints. That is, it computes the mean
-        squared distance of each datapoint to its closest centroid.
-
-        Args:
-            data: The data for which to compute the inertia values.
-
-        Returns
-        -------
-            A tensor of shape ``[num_datapoints]`` with the inertia of each datapoint.
-
-        Attention:
-            When calling this function in a multi-process environment, each process receives only
-            a subset of the predictions. If you want to aggregate predictions, make sure to gather
-            the values returned from this method.
-        """
-        loader = DataLoader(
-            dataset_from_tensors(data),
-            batch_size=self.batch_size or len(data),
-            collate_fn=collate_tensor,
-        )
-        result = self.trainer().predict(KMeansLightningModule(self.model_, predict_target="inertias"), loader)
-        return torch.cat(cast(list[torch.Tensor], result))
-
-    def transform(self, data: TensorLike) -> torch.Tensor:
-        """
-        Transforms the provided data into the cluster-distance space. That is, it returns the
-        distance of each datapoint to each cluster centroid.
-
-        Args:
-            data: The data to transform.
-
-        Returns
-        -------
-            A tensor of shape ``[num_datapoints, num_clusters]`` with the distances to the cluster
-            centroids.
-
-        Attention:
-            When calling this function in a multi-process environment, each process receives only
-            a subset of the predictions. If you want to aggregate predictions, make sure to gather
-            the values returned from this method.
-        """
-        loader = DataLoader(
-            dataset_from_tensors(data),
-            batch_size=self.batch_size or len(data),
-            collate_fn=collate_tensor,
-        )
-        result = self.trainer().predict(KMeansLightningModule(self.model_, predict_target="distances"), loader)
-        return torch.cat(cast(list[torch.Tensor], result))
+    def transform(self, data: TensorLike | PreparedData) -> torch.Tensor:
+        """Transform ``data`` into the cluster-distance space of shape ``[num_datapoints, num_clusters]``."""
+        prepared, chunk_size = self._prepare_inference(data)
+        return predict_kmeans(prepared, self.model_, chunk_size, "distances")

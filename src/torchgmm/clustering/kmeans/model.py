@@ -6,6 +6,11 @@ from torch import jit, nn
 from torchgmm.base.nn import Configurable
 
 
+def centroid_distances(data: torch.Tensor, centroids: torch.Tensor) -> torch.Tensor:
+    """Compute distances from coordinate differences to retain precision on offset data."""
+    return torch.cdist(data, centroids, compute_mode="donot_use_mm_for_euclid_dist")
+
+
 @dataclass
 class KMeansModelConfig:
     """
@@ -69,7 +74,7 @@ class KMeansModel(Configurable[KMeansModelConfig], nn.Module):
             - A tensor of shape ``[num_datapoints]`` with the inertia (squared distance to the
               closest centroid) of each datapoint.
         """
-        distances = torch.cdist(data, self.centroids)
+        distances = centroid_distances(data, self.centroids)
         assignments = distances.min(1, keepdim=True).indices
         inertias = distances.gather(1, assignments).square()
         return distances, assignments.squeeze(1), inertias.squeeze(1)
