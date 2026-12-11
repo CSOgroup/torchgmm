@@ -84,3 +84,22 @@ def test_fit_inertia(
     sklearn_inertia = gmm.fit(data.numpy()).score(data.numpy())
 
     assert math.isclose(ours_inertia, -sklearn_inertia / data.size(0), rel_tol=0.01, abs_tol=0.01)
+
+
+def test_identical_rows_converges_and_refit_resets_inertia(tmp_path):
+    data = torch.ones((50, 3), dtype=torch.float32)
+    km = KMeans(2, accelerator="cpu", max_epochs=10).fit(data)
+    assert km.converged_
+    assert km.num_iter_ == 1
+    assert hasattr(km, "inertia_")
+
+    # Refitting with max_epochs=0 must not leave stale inertia_
+    km.set_params({"max_epochs": 0}).fit(data)
+    assert "inertia_" not in km.__dict__
+
+    # Float64 save/load preserves dtype
+    data64 = torch.randn(100, 3, dtype=torch.float64)
+    km64 = KMeans(2, accelerator="cpu", precision=64, max_epochs=10).fit(data64)
+    km64.save(tmp_path)
+    loaded = KMeans.load(tmp_path)
+    assert loaded.model_.centroids.dtype == torch.float64

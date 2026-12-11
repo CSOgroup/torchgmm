@@ -189,3 +189,68 @@ def test_gpu_fit_predict(covariance_type: CovarianceType):
     assert math.isfinite(estimator.nll_)
     assert estimator.model_.means.device.type == "cpu"
     assert torch.equal(labels, estimator.predict(prepared))
+
+
+def test_full_covariance_numerical_stability_and_empty_component():
+    # Regression test: clusters far from global mean with tiny spread must not fail Cholesky
+    torch.manual_seed(0)
+    c1 = torch.randn(500, 3) * 0.01 - 100.0
+    c2 = torch.randn(500, 3) * 0.01 + 100.0
+    data = torch.cat([c1, c2], dim=0)
+    for batch_size in (None, 256):
+        gmm = GaussianMixture(
+            2,
+            covariance_type="full",
+            batch_size=batch_size,
+            accelerator="cpu",
+            max_epochs=25,
+        ).fit(data)
+        assert math.isfinite(gmm.nll_)
+
+    # Regression test: empty initial component must not produce an indefinite covariance
+    small = torch.tensor([[10.0], [11.0], [12.0]])
+    init_means = torch.tensor([[10.0], [100.0]])
+    gmm_empty = GaussianMixture(
+        2,
+        covariance_type="full",
+        init_means=init_means,
+        accelerator="cpu",
+        max_epochs=10,
+    ).fit(small)
+    assert math.isfinite(gmm_empty.nll_)
+
+
+def test_clone_and_float64_save_load(tmp_path):
+    gmm = GaussianMixture(3, accelerator="cpu")
+    assert gmm._kmeans_max_epochs() == 300
+    cloned = gmm.clone()
+    assert cloned._kmeans_max_epochs() == 300
+    assert cloned.trainer_params is None
+
+    data64 = torch.randn(200, 4, dtype=torch.float64)
+    gmm64 = GaussianMixture(3, accelerator="cpu", precision=64, max_epochs=10).fit(data64)
+    gmm64.save(tmp_path)
+    loaded = GaussianMixture.load(tmp_path)
+    assert loaded.model_.means.dtype == torch.float64
+    assert torch.equal(loaded.predict(data64), gmm64.predict(data64))
+
+
+def test_unsupported_trainer_params_warns():
+    data = torch.randn(100, 3)
+    with pytest.warns(UserWarning, match="num_nodes"):
+        GaussianMixture(2, trainer_params={"accelerator": "cpu", "num_nodes": 2, "max_epochs": 3}).fit(data)
+
+
+def test_nonresident_auto_chunk_size():
+    data = torch.randn(1000, 4)
+    prep = PreparedData(
+        tensor=data,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        on_device=False,
+        n_samples=1000,
+        n_features=4,
+    )
+    # Must bound chunk size when on_device=False and batch_size=None
+    assert prep.resolve_chunk_size(None) <= 1000
+    assert prep.resolve_chunk_size(128) == 128

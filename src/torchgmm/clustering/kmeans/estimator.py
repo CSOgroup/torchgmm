@@ -92,12 +92,14 @@ class KMeans(
         self.num_iter_ = num_iter
         if not np.isnan(inertia):
             self.inertia_ = inertia
+        else:
+            self.__dict__.pop("inertia_", None)
         return self
 
     def _prepare_inference(self, data: TensorLike | PreparedData) -> tuple[PreparedData, int]:
         config = self.runtime_config(default_max_epochs=300).single_device()
         prepared = PreparedData.from_array(data, config.device_for_rank(0), config.dtype)
-        chunk_size = self.batch_size or prepared.n_samples
+        chunk_size = prepared.resolve_chunk_size(self.batch_size)
         return prepared, chunk_size
 
     def predict(self, data: TensorLike | PreparedData) -> torch.Tensor:

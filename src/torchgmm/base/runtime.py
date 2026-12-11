@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import logging
 import os
-import socket
+import pickle
 import sys
-import traceback
+import tempfile
+import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, TypeVar
 
 import numpy as np
@@ -32,26 +34,39 @@ _PRECISION_TO_DTYPE: dict[Any, torch.dtype] = {
     torch.float64: torch.float64,
 }
 
-
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+# Legacy Lightning trainer_params keys that are either supported or harmlessly ignored.
+_SUPPORTED_TRAINER_PARAMS = {
+    "accelerator",
+    "devices",
+    "max_epochs",
+    "precision",
+    "strategy",
+    "enable_progress_bar",
+}
+_BENIGN_LEGACY_TRAINER_PARAMS = {
+    "enable_model_summary",
+    "enable_checkpointing",
+    "logger",
+    "log_every_n_steps",
+}
 
 
 def _resolve_accelerator_and_devices(
     accelerator: str | torch.device | None,
     devices: int | list[int] | tuple[int, ...] | str | None,
+    dtype: torch.dtype,
 ) -> tuple[str, list[int | None]]:
     """Resolve user-friendly ``accelerator`` and ``devices`` into ``(device_type, device_ids)``."""
     explicit_device_id: int | None = None
+    auto_accelerator = accelerator is None or accelerator == "auto"
+
     if isinstance(accelerator, torch.device):
         acc = accelerator.type
         explicit_device_id = accelerator.index
-    elif accelerator is None or accelerator == "auto":
+    elif auto_accelerator:
         if torch.cuda.is_available():
             acc = "cuda"
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available() and dtype != torch.float64:
             acc = "mps"
         else:
             acc = "cpu"
@@ -77,7 +92,17 @@ def _resolve_accelerator_and_devices(
     else:
         raise ValueError(f"Unsupported accelerator type: {type(accelerator).__name__}")
 
-    if explicit_device_id is not None and devices in (None, "auto"):
+    if explicit_device_id is not None:
+        if devices not in (None, "auto", 1):
+            raise ValueError(
+                f"Cannot combine explicit device index in accelerator={accelerator!r} with devices={devices!r}."
+            )
+        if acc == "cuda":
+            available = torch.cuda.device_count()
+            if explicit_device_id < 0 or explicit_device_id >= available:
+                raise ValueError(
+                    f"Invalid CUDA device index {explicit_device_id}; available devices: 0..{available - 1}."
+                )
         return acc, [explicit_device_id]
 
     if devices in (None, "auto"):
@@ -128,8 +153,6 @@ class RuntimeConfig:
 
     @property
     def world_size(self) -> int:
-        if dist.is_available() and dist.is_initialized():
-            return dist.get_world_size()
         return len(self.device_ids)
 
     def device_for_rank(self, rank: int = 0) -> torch.device:
@@ -140,11 +163,27 @@ class RuntimeConfig:
             return torch.device("mps")
         return torch.device("cpu")
 
+    def device_for_external_rank(self) -> torch.device:
+        """Resolve the device for a caller running inside an externally initialized process group (e.g. ``torchrun``)."""
+        if self.device_type == "cuda":
+            local_rank_env = os.environ.get("LOCAL_RANK")
+            if local_rank_env is not None:
+                return torch.device(f"cuda:{int(local_rank_env)}")
+            return torch.device(f"cuda:{torch.cuda.current_device()}")
+        if self.device_type == "mps":
+            return torch.device("mps")
+        return torch.device("cpu")
+
     def single_device(self) -> RuntimeConfig:
         """Return a single-device config (used for inference after multi-process training)."""
+        if dist.is_available() and dist.is_initialized() and self.device_type == "cuda":
+            dev = self.device_for_external_rank()
+            first_id: int | None = dev.index
+        else:
+            first_id = self.device_ids[0]
         return RuntimeConfig(
             device_type=self.device_type,
-            device_ids=(self.device_ids[0],),
+            device_ids=(first_id,),
             dtype=self.dtype,
             max_epochs=self.max_epochs,
             strategy="auto",
@@ -166,6 +205,19 @@ class RuntimeConfig:
     ) -> RuntimeConfig:
         """Build a :class:`RuntimeConfig` from direct kwargs and/or legacy ``trainer_params``."""
         tp = trainer_params or {}
+        unsupported = sorted(
+            k
+            for k, v in tp.items()
+            if k not in _SUPPORTED_TRAINER_PARAMS and not (k in _BENIGN_LEGACY_TRAINER_PARAMS and v in (False, None, 1))
+        )
+        if unsupported:
+            warnings.warn(
+                f"Ignoring unsupported `trainer_params` keys in the pure-PyTorch backend: {unsupported}. "
+                "For multi-node training, launch with `torchrun`.",
+                UserWarning,
+                stacklevel=3,
+            )
+
         eff_acc = accelerator if accelerator is not None else tp.get("accelerator", "auto")
         eff_devices = devices if devices is not None else tp.get("devices", "auto")
         eff_precision = precision if precision is not None else tp.get("precision", 32)
@@ -183,7 +235,7 @@ class RuntimeConfig:
             )
         dtype = _PRECISION_TO_DTYPE[eff_precision]
 
-        device_type, device_ids = _resolve_accelerator_and_devices(eff_acc, eff_devices)
+        device_type, device_ids = _resolve_accelerator_and_devices(eff_acc, eff_devices, dtype)
         if device_type == "mps" and dtype == torch.float64:
             raise ValueError("MPS does not support float64 precision. Use precision=32 or accelerator='cpu'.")
 
@@ -192,6 +244,15 @@ class RuntimeConfig:
             raise ValueError(
                 f"Unsupported strategy={eff_strategy!r}. Expected 'auto', 'ddp', 'ddp_spawn', or 'ddp_fork'."
             )
+
+        if len(device_ids) > 1 and eff_strategy_str == "ddp_fork":
+            if device_type == "cuda":
+                raise ValueError(
+                    "strategy='ddp_fork' is only supported on CPU (forking after CUDA initialization is unsafe); "
+                    "use strategy='ddp' or strategy='ddp_spawn' for CUDA."
+                )
+            if sys.platform != "linux":
+                raise ValueError("strategy='ddp_fork' is only supported on Linux; use strategy='ddp_spawn'.")
 
         return cls(
             device_type=device_type,
@@ -270,9 +331,19 @@ def _materialize_dataset(dataset: Dataset[Any]) -> torch.Tensor:
     return torch.as_tensor(batch)
 
 
+_HOST_STREAM_TARGET_BYTES = 64 * 1024 * 1024
+
+
 @dataclass
 class PreparedData:
-    """Data prepared once on a target device (or host if too large) for reuse across repeated fits."""
+    """Data prepared once on a target device (or host if too large) for reuse across repeated fits.
+
+    Note:
+        For single-device multi-fit workflows (e.g. searching over ``K``), prepare once with
+        :meth:`from_array` and reuse across fits. When running inside an externally initialized
+        ``torch.distributed`` process group, a ``PreparedData`` instance is treated as the
+        caller's already-local shard on that rank.
+    """
 
     tensor: torch.Tensor
     device: torch.device
@@ -341,6 +412,15 @@ class PreparedData:
             n_samples=n_samples,
             n_features=n_features,
         )
+
+    def resolve_chunk_size(self, batch_size: int | None) -> int:
+        """Return an effective chunk size, bounding host-to-device transfers when ``not on_device``."""
+        if batch_size is not None and batch_size > 0:
+            return min(batch_size, self.n_samples)
+        if self.on_device:
+            return self.n_samples
+        row_bytes = max(1, self.n_features * self.tensor.element_size())
+        return min(self.n_samples, max(1, _HOST_STREAM_TARGET_BYTES // row_bytes))
 
     def iter_chunks(self, chunk_size: int) -> Iterator[tuple[int, int, torch.Tensor]]:
         """Yield ``(start, end, chunk_on_device)`` slices."""
@@ -473,35 +553,61 @@ def _shard_tensor_for_rank(tensor: torch.Tensor, rank: int, world_size: int) -> 
 def _distributed_worker(
     rank: int,
     world_size: int,
-    port: int,
+    store_path: str,
+    result_path: str,
     config: RuntimeConfig,
     full_tensor: torch.Tensor,
     base_seed: int,
     fn: Callable[..., Any],
     kwargs: dict[str, Any],
-    result_queue: Any,
 ) -> None:
+    backend = "nccl" if config.device_type == "cuda" else "gloo"
+    device = config.device_for_rank(rank)
+    if config.device_type == "cuda":
+        torch.cuda.set_device(device)
+
+    store = dist.FileStore(store_path, world_size)
+    dist.init_process_group(backend=backend, store=store, rank=rank, world_size=world_size)
     try:
-        os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = str(port)
-        backend = "nccl" if config.device_type == "cuda" else "gloo"
-        device = config.device_for_rank(rank)
-        if config.device_type == "cuda":
-            torch.cuda.set_device(device)
-        dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
-        try:
-            # Derive per-rank RNG seed deterministically from the parent's RNG state
-            torch.manual_seed((base_seed + rank) % (2**63 - 1))
-            local_tensor = _shard_tensor_for_rank(full_tensor, rank, world_size)
-            prepared = PreparedData.from_array(local_tensor, device, config.dtype)
-            collective = Collective(rank=rank, world_size=world_size)
-            out = fn(prepared, collective=collective, **kwargs)
-            if rank == 0:
-                result_queue.put(("ok", out))
-        finally:
-            dist.destroy_process_group()
-    except BaseException:  # noqa: BLE001
-        result_queue.put(("err", traceback.format_exc()))
+        # Derive per-rank RNG seed deterministically from the parent's RNG state
+        torch.manual_seed((base_seed + rank) % (2**63 - 1))
+        local_tensor = _shard_tensor_for_rank(full_tensor, rank, world_size)
+        prepared = PreparedData.from_array(local_tensor, device, config.dtype)
+        collective = Collective(rank=rank, world_size=world_size)
+        out = fn(prepared, collective=collective, **kwargs)
+        if rank == 0:
+            # Serialize by value to a temp file (avoids PyTorch mp.Queue FD-passing race on worker exit)
+            with Path(result_path).open("wb") as f:
+                pickle.dump(out, f)
+    finally:
+        dist.destroy_process_group()
+
+
+def _to_validated_cpu_tensor(
+    data: np.ndarray | torch.Tensor | Dataset[Any] | PreparedData,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    if isinstance(data, PreparedData):
+        _check_dtype_precision(data.tensor, dtype)
+        tensor = data.tensor.detach().cpu()
+    elif isinstance(data, Dataset):
+        mat = _materialize_dataset(data)
+        _check_dtype_precision(mat, dtype)
+        tensor = mat.detach().cpu()
+    elif isinstance(data, torch.Tensor):
+        _check_dtype_precision(data, dtype)
+        tensor = data.detach().cpu()
+    else:
+        _check_dtype_precision(data, dtype)
+        tensor = torch.from_numpy(np.ascontiguousarray(np.asarray(data)))
+
+    if tensor.dtype != dtype:
+        tensor = tensor.to(dtype=dtype)
+    if tensor.ndim != 2:
+        raise ValueError(
+            f"Expected 2D tabular data of shape [num_datapoints, num_features], got shape {tuple(tensor.shape)}."
+        )
+    return tensor
 
 
 def run_with_runtime(
@@ -510,19 +616,15 @@ def run_with_runtime(
     fn: Callable[..., T],
     **kwargs: Any,
 ) -> T:
-    """Execute ``fn(prepared, collective=..., **kwargs)`` on 1 device, an active ``torch.distributed`` group, or spawned/forked DDP workers."""
+    """Execute ``fn(prepared, collective=..., **kwargs)`` on 1 device, an active ``torch.distributed`` group, or local DDP workers."""
     # Case 1: Caller already initialized torch.distributed (e.g. torchrun / SLURM)
     if dist.is_available() and dist.is_initialized():
         collective = Collective.from_dist()
-        device = config.device_for_rank(collective.rank)
+        device = config.device_for_external_rank()
         if isinstance(data, PreparedData):
             prepared = PreparedData.from_array(data, device, config.dtype)
         else:
-            base = _materialize_dataset(data) if isinstance(data, Dataset) else data
-            _check_dtype_precision(base, config.dtype)
-            tensor = (
-                base if isinstance(base, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(np.asarray(base)))
-            )
+            tensor = _to_validated_cpu_tensor(data, config.dtype)
             local = _shard_tensor_for_rank(tensor, collective.rank, collective.world_size)
             prepared = PreparedData.from_array(local, device, config.dtype)
         return fn(prepared, collective=collective, **kwargs)
@@ -533,55 +635,23 @@ def run_with_runtime(
         prepared = PreparedData.from_array(data, device, config.dtype)
         return fn(prepared, collective=Collective.single(), **kwargs)
 
-    # Case 3: Multi-device launch via torch.multiprocessing + torch.distributed
-    if isinstance(data, PreparedData):
-        full_tensor = data.tensor.detach().cpu()
-    elif isinstance(data, Dataset):
-        full_tensor = _materialize_dataset(data).detach().cpu()
-    elif isinstance(data, torch.Tensor):
-        _check_dtype_precision(data, config.dtype)
-        full_tensor = data.detach().cpu()
-    else:
-        _check_dtype_precision(data, config.dtype)
-        full_tensor = torch.from_numpy(np.ascontiguousarray(np.asarray(data)))
-
-    if full_tensor.dtype != config.dtype:
-        full_tensor = full_tensor.to(dtype=config.dtype)
-    if full_tensor.ndim != 2:
-        raise ValueError(
-            f"Expected 2D tabular data of shape [num_datapoints, num_features], got shape {tuple(full_tensor.shape)}."
-        )
-
+    # Case 3: Local multi-device launch via torch.multiprocessing.start_processes + FileStore
+    full_tensor = _to_validated_cpu_tensor(data, config.dtype)
     use_fork = config.strategy == "ddp_fork" and sys.platform == "linux"
     start_method = "fork" if use_fork else "spawn"
-    ctx = mp.get_context(start_method)
     if start_method == "spawn":
         full_tensor.share_memory_()
 
-    port = _find_free_port()
     base_seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
-    result_queue = ctx.Queue()
-    procs = [
-        ctx.Process(
-            target=_distributed_worker,
-            args=(rank, config.world_size, port, config, full_tensor, base_seed, fn, kwargs, result_queue),
+    with tempfile.TemporaryDirectory(prefix="torchgmm_ddp_") as tmp_dir:
+        store_path = str(Path(tmp_dir) / "filestore")
+        result_path = str(Path(tmp_dir) / "result.pkl")
+        mp.start_processes(
+            _distributed_worker,
+            args=(config.world_size, store_path, result_path, config, full_tensor, base_seed, fn, kwargs),
+            nprocs=config.world_size,
+            join=True,
+            start_method=start_method,
         )
-        for rank in range(config.world_size)
-    ]
-    for p in procs:
-        p.start()
-
-    status: str | None = None
-    payload: Any = None
-    try:
-        status, payload = result_queue.get()
-    finally:
-        for p in procs:
-            p.join()
-
-    if status == "err":
-        raise RuntimeError(f"Distributed worker failed:\n{payload}")
-    for p in procs:
-        if p.exitcode != 0:
-            raise RuntimeError(f"Distributed worker exited with non-zero exit code {p.exitcode}.")
-    return payload
+        with Path(result_path).open("rb") as f:
+            return pickle.load(f)

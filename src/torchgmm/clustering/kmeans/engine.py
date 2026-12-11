@@ -205,7 +205,7 @@ def kmeans_lloyd(
             shift = float(torch.linalg.norm(new_centroids - centroids).item())
             centroids = new_centroids
             pbar.update(1, inertia=inertia)
-            if tol > 0 and shift < tol:
+            if convergence_tolerance > 0 and shift <= tol:
                 converged = True
                 break
     finally:
@@ -228,7 +228,7 @@ def fit_kmeans(
 ) -> tuple[KMeansModel, bool, int, float]:
     """Fit a :class:`KMeansModel` using the unified pure-PyTorch engine."""
     coll = collective or Collective.single()
-    chunk_size = batch_size if (batch_size is not None and batch_size > 0) else prepared.n_samples
+    chunk_size = prepared.resolve_chunk_size(batch_size)
 
     if init_strategy == "random":
         centroids = kmeans_random_init(prepared, num_clusters, collective=coll)

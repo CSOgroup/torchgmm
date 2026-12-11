@@ -39,18 +39,15 @@ class BaseEstimator(ABC):
         user_params: dict[str, Any] | None = None,
         overwrite_params: dict[str, Any] | None = None,
     ):
+        self.trainer_params = user_params
         self.trainer_params_user = user_params
-        self.trainer_params = {
-            "enable_progress_bar": logger.getEffectiveLevel() <= logging.INFO,
-            **(default_params or {}),
-            **(user_params or {}),
-            **(overwrite_params or {}),
-        }
+        self._default_trainer_params = default_params or {}
+        self._overwrite_trainer_params = overwrite_params or {}
 
     def runtime_config(
         self,
         *,
-        default_max_epochs: int = 100,
+        default_max_epochs: int | None = None,
         max_epochs: int | None = None,
         accelerator: Any = None,
         devices: Any = None,
@@ -59,8 +56,18 @@ class BaseEstimator(ABC):
         enable_progress_bar: bool | None = None,
     ) -> RuntimeConfig:
         """Resolve the :class:`~torchgmm.base.runtime.RuntimeConfig` for this estimator."""
+        merged_tp = {
+            **self._default_trainer_params,
+            **(self.trainer_params or {}),
+            **self._overwrite_trainer_params,
+        }
+        eff_default_max_epochs = (
+            default_max_epochs
+            if default_max_epochs is not None
+            else int(self._default_trainer_params.get("max_epochs", 100))
+        )
         return RuntimeConfig.resolve(
-            default_max_epochs=default_max_epochs,
+            default_max_epochs=eff_default_max_epochs,
             max_epochs=max_epochs if max_epochs is not None else getattr(self, "max_epochs", None),
             accelerator=accelerator if accelerator is not None else getattr(self, "accelerator", None),
             devices=devices if devices is not None else getattr(self, "devices", None),
@@ -69,7 +76,7 @@ class BaseEstimator(ABC):
             enable_progress_bar=(
                 enable_progress_bar if enable_progress_bar is not None else getattr(self, "enable_progress_bar", None)
             ),
-            trainer_params=self.trainer_params,
+            trainer_params=merged_tp,
         )
 
     # ---------------------------------------------------------------------------------------------

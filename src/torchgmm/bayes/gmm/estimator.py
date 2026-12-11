@@ -82,28 +82,30 @@ class GaussianMixture(
     def _kmeans_max_epochs(self) -> int:
         if self.max_epochs is not None:
             return int(self.max_epochs)
-        if self.trainer_params_user and "max_epochs" in self.trainer_params_user:
-            return int(self.trainer_params_user["max_epochs"])
+        if self.trainer_params and "max_epochs" in self.trainer_params:
+            return int(self.trainer_params["max_epochs"])
         return 300
+
+    def _fit_kwargs(self, config: Any, *, return_labels: bool) -> dict[str, Any]:
+        return {
+            "num_components": self.num_components,
+            "covariance_type": self.covariance_type,
+            "init_strategy": self.init_strategy,
+            "init_means": self.init_means,
+            "convergence_tolerance": self.convergence_tolerance,
+            "covariance_regularization": self.covariance_regularization,
+            "batch_size": self.batch_size,
+            "max_epochs": config.max_epochs,
+            "kmeans_max_epochs": self._kmeans_max_epochs(),
+            "enable_progress_bar": config.enable_progress_bar,
+            "return_labels": return_labels,
+        }
 
     def fit(self, data: TensorLike | PreparedData) -> GaussianMixture:
         """Fit the Gaussian mixture on ``data`` using the EM algorithm."""
         config = self.runtime_config(default_max_epochs=100)
         model, converged, num_iter, nll, _ = run_with_runtime(
-            config,
-            data,
-            fit_gmm,
-            num_components=self.num_components,
-            covariance_type=self.covariance_type,
-            init_strategy=self.init_strategy,
-            init_means=self.init_means,
-            convergence_tolerance=self.convergence_tolerance,
-            covariance_regularization=self.covariance_regularization,
-            batch_size=self.batch_size,
-            max_epochs=config.max_epochs,
-            kmeans_max_epochs=self._kmeans_max_epochs(),
-            enable_progress_bar=config.enable_progress_bar,
-            return_labels=False,
+            config, data, fit_gmm, **self._fit_kwargs(config, return_labels=False)
         )
         self.model_ = model
         self.converged_ = converged
@@ -115,20 +117,7 @@ class GaussianMixture(
         """Fit the Gaussian mixture on ``data`` and return component predictions."""
         config = self.runtime_config(default_max_epochs=100)
         model, converged, num_iter, nll, labels = run_with_runtime(
-            config,
-            data,
-            fit_gmm,
-            num_components=self.num_components,
-            covariance_type=self.covariance_type,
-            init_strategy=self.init_strategy,
-            init_means=self.init_means,
-            convergence_tolerance=self.convergence_tolerance,
-            covariance_regularization=self.covariance_regularization,
-            batch_size=self.batch_size,
-            max_epochs=config.max_epochs,
-            kmeans_max_epochs=self._kmeans_max_epochs(),
-            enable_progress_bar=config.enable_progress_bar,
-            return_labels=True,
+            config, data, fit_gmm, **self._fit_kwargs(config, return_labels=True)
         )
         self.model_ = model
         self.converged_ = converged
@@ -141,7 +130,7 @@ class GaussianMixture(
     def _prepare_inference(self, data: TensorLike | PreparedData) -> tuple[PreparedData, int]:
         config = self.runtime_config(default_max_epochs=100).single_device()
         prepared = PreparedData.from_array(data, config.device_for_rank(0), config.dtype)
-        chunk_size = self.batch_size or prepared.n_samples
+        chunk_size = prepared.resolve_chunk_size(self.batch_size)
         return prepared, chunk_size
 
     def sample(self, num_datapoints: int) -> torch.Tensor:

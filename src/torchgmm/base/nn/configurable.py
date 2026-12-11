@@ -134,10 +134,14 @@ class Configurable(Generic[C_co]):
             config_args = json.load(f)
             config = _init_config(config_cls, config_args)
 
-        # Initialize model
+        # Initialize model and preserve floating dtype stored in checkpoint (e.g. float64)
         model = cls(config)  # type: ignore
         with (path / "parameters.pt").open("rb") as f:
             state_dict = torch.load(f, weights_only=True)
+        for v in state_dict.values():
+            if isinstance(v, torch.Tensor) and v.is_floating_point():
+                model = model.to(dtype=v.dtype)  # pylint: disable=no-member
+                break
         model.load_state_dict(state_dict)  # pylint: disable=no-member
         return model
 

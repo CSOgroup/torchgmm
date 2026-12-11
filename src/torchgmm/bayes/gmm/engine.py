@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 
 import torch
 
@@ -70,20 +71,44 @@ def _finalize_covariances(
     means: torch.Tensor,
     *,
     sum_x2: torch.Tensor | None = None,
+    sum_sq_diff: torch.Tensor | None = None,
     xtx: torch.Tensor | None = None,
     n_total: float = 0.0,
     centered_full_cov: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    k = means.shape[0]
+    k, d = means.shape
+    device = means.device
     dtype = means.dtype
-    nk_safe = nk.clamp_min(10.0 * torch.finfo(dtype).eps)
+    eps = 10.0 * torch.finfo(dtype).eps
+    valid = nk > eps
+    nk_safe = nk.clamp_min(eps)
 
     if covariance_type == "diag":
+        if sum_sq_diff is not None:
+            covars = torch.full((k, d), reg, device=device, dtype=dtype)
+            if valid.any():
+                covars[valid] = (sum_sq_diff[valid] / nk[valid].unsqueeze(1)).clamp_min_(0.0) + reg
+            return covars
         assert sum_x2 is not None
-        return (sum_x2 / nk_safe.unsqueeze(1) - means.square()).clamp_min_(0.0) + reg
+        covars = torch.full((k, d), reg, device=device, dtype=dtype)
+        if valid.any():
+            covars[valid] = (sum_x2[valid] / nk[valid].unsqueeze(1) - means[valid].square()).clamp_min_(0.0) + reg
+        return covars
+
     if covariance_type == "spherical":
+        if sum_sq_diff is not None:
+            covars = torch.full((k,), reg, device=device, dtype=dtype)
+            if valid.any():
+                covars[valid] = (sum_sq_diff[valid] / nk[valid].unsqueeze(1)).mean(dim=1).clamp_min_(0.0) + reg
+            return covars
         assert sum_x2 is not None
-        return (sum_x2 / nk_safe.unsqueeze(1) - means.square()).mean(dim=1).clamp_min_(0.0) + reg
+        covars = torch.full((k,), reg, device=device, dtype=dtype)
+        if valid.any():
+            covars[valid] = (sum_x2[valid] / nk[valid].unsqueeze(1) - means[valid].square()).mean(dim=1).clamp_min_(
+                0.0
+            ) + reg
+        return covars
+
     if covariance_type == "tied":
         assert xtx is not None
         avg_x2 = xtx / n_total
@@ -95,7 +120,9 @@ def _finalize_covariances(
 
     # covariance_type == "full"
     assert centered_full_cov is not None
-    covars = centered_full_cov / nk_safe.view(k, 1, 1)
+    covars = torch.zeros((k, d, d), device=device, dtype=dtype)
+    if valid.any():
+        covars[valid] = centered_full_cov[valid] / nk[valid].view(-1, 1, 1)
     covars = 0.5 * (covars + covars.transpose(-1, -2))
     covars.diagonal(dim1=-2, dim2=-1).add_(reg)
     return covars
@@ -117,7 +144,7 @@ def _init_gmm_params(
     device = prepared.device
     dtype = prepared.dtype
     d = prepared.n_features
-    x2_full = prepared.ensure_x2() if covariance_type in ("diag", "spherical") else None
+    eps = 10.0 * torch.finfo(dtype).eps
     xtx = prepared.ensure_xtx(chunk_size, collective=collective) if covariance_type == "tied" else None
 
     if init_means is not None:
@@ -142,14 +169,14 @@ def _init_gmm_params(
 
     nk = torch.zeros(k, device=device, dtype=dtype)
     sum_x = torch.zeros((k, d), device=device, dtype=dtype)
-    sum_x2 = torch.zeros((k, d), device=device, dtype=dtype) if covariance_type in ("diag", "spherical") else None
+    sum_sq_diff = torch.zeros((k, d), device=device, dtype=dtype) if covariance_type in ("diag", "spherical") else None
     centered_full_cov = torch.zeros((k, d, d), device=device, dtype=dtype) if covariance_type == "full" else None
 
     if use_hard_assign:
         assert means is not None
         ref_means = means
         c_norm2 = (ref_means * ref_means).sum(dim=1).unsqueeze(0)
-        for start, end, x_c in prepared.iter_chunks(chunk_size):
+        for _, _, x_c in prepared.iter_chunks(chunk_size):
             dists = c_norm2 - 2.0 * (x_c @ ref_means.t())
             assign = dists.argmin(dim=1)
             counts = torch.bincount(assign, minlength=k).to(dtype)
@@ -157,9 +184,9 @@ def _init_gmm_params(
             if init_means is not None:
                 sum_x.index_add_(0, assign, x_c)
             if covariance_type in ("diag", "spherical"):
-                assert sum_x2 is not None
-                x2_c = x2_full[start:end] if x2_full is not None else x_c.square()
-                sum_x2.index_add_(0, assign, x2_c)
+                assert sum_sq_diff is not None
+                diff_sq = (x_c - ref_means[assign]).square_()
+                sum_sq_diff.index_add_(0, assign, diff_sq)
             elif covariance_type == "full":
                 assert centered_full_cov is not None
                 for i in range(k):
@@ -171,20 +198,26 @@ def _init_gmm_params(
         collective.all_reduce_sum(nk)
         if init_means is not None:
             collective.all_reduce_sum(sum_x)
-        if sum_x2 is not None:
-            collective.all_reduce_sum(sum_x2)
+        if sum_sq_diff is not None:
+            collective.all_reduce_sum(sum_sq_diff)
         if centered_full_cov is not None:
             collective.all_reduce_sum(centered_full_cov)
 
-        nk_safe = nk.clamp_min(10.0 * torch.finfo(dtype).eps)
+        valid = nk > eps
         if init_means is not None:
-            means = sum_x / nk_safe.unsqueeze(1)
-            if covariance_type == "full":
-                assert centered_full_cov is not None
-                delta = means - ref_means
-                centered_full_cov.sub_(nk_safe.view(k, 1, 1) * (delta.unsqueeze(2) * delta.unsqueeze(1)))
+            means = ref_means.clone()
+            if valid.any():
+                means[valid] = sum_x[valid] / nk[valid].unsqueeze(1)
+                delta = means[valid] - ref_means[valid]
+                if sum_sq_diff is not None:
+                    sum_sq_diff[valid] = (sum_sq_diff[valid] - nk[valid].unsqueeze(1) * delta.square()).clamp_min_(0.0)
+                if centered_full_cov is not None:
+                    centered_full_cov[valid] = centered_full_cov[valid] - nk[valid].view(-1, 1, 1) * (
+                        delta.unsqueeze(2) * delta.unsqueeze(1)
+                    )
+        nk_safe = nk.clamp_min(eps)
     else:
-        ref_mean = prepared.ensure_x_mean(chunk_size, collective=collective) if covariance_type == "full" else None
+        ref_mean = prepared.ensure_x_mean(chunk_size, collective=collective)
         for start, end, x_c in prepared.iter_chunks(chunk_size):
             b = end - start
             resp = torch.rand((b, k), device=device, dtype=dtype)
@@ -192,11 +225,11 @@ def _init_gmm_params(
             nk.add_(resp.sum(dim=0))
             sum_x.addmm_(resp.t(), x_c)
             if covariance_type in ("diag", "spherical"):
-                assert sum_x2 is not None
-                x2_c = x2_full[start:end] if x2_full is not None else x_c.square()
-                sum_x2.addmm_(resp.t(), x2_c)
+                assert sum_sq_diff is not None
+                xc_sq = (x_c - ref_mean).square()
+                sum_sq_diff.addmm_(resp.t(), xc_sq)
             elif covariance_type == "full":
-                assert centered_full_cov is not None and ref_mean is not None
+                assert centered_full_cov is not None
                 xc = x_c - ref_mean
                 buf = torch.empty_like(xc)
                 for i in range(k):
@@ -205,25 +238,31 @@ def _init_gmm_params(
 
         collective.all_reduce_sum(nk)
         collective.all_reduce_sum(sum_x)
-        if sum_x2 is not None:
-            collective.all_reduce_sum(sum_x2)
+        if sum_sq_diff is not None:
+            collective.all_reduce_sum(sum_sq_diff)
         if centered_full_cov is not None:
             collective.all_reduce_sum(centered_full_cov)
 
-        nk_safe = nk.clamp_min(10.0 * torch.finfo(dtype).eps)
-        means = sum_x / nk_safe.unsqueeze(1)
-        if covariance_type == "full":
-            assert centered_full_cov is not None and ref_mean is not None
-            delta = means - ref_mean.unsqueeze(0)
-            centered_full_cov.sub_(nk_safe.view(k, 1, 1) * (delta.unsqueeze(2) * delta.unsqueeze(1)))
+        valid = nk > eps
+        nk_safe = nk.clamp_min(eps)
+        means = ref_mean.unsqueeze(0).expand(k, d).clone()
+        if valid.any():
+            means[valid] = sum_x[valid] / nk[valid].unsqueeze(1)
+            delta = means[valid] - ref_mean.unsqueeze(0)
+            if sum_sq_diff is not None:
+                sum_sq_diff[valid] = (sum_sq_diff[valid] - nk[valid].unsqueeze(1) * delta.square()).clamp_min_(0.0)
+            if centered_full_cov is not None:
+                centered_full_cov[valid] = centered_full_cov[valid] - nk[valid].view(-1, 1, 1) * (
+                    delta.unsqueeze(2) * delta.unsqueeze(1)
+                )
 
     priors = nk_safe / nk_safe.sum()
     covars = _finalize_covariances(
         covariance_type,
         reg,
-        nk_safe,
+        nk,
         means,
-        sum_x2=sum_x2,
+        sum_sq_diff=sum_sq_diff,
         xtx=xtx,
         n_total=n_total,
         centered_full_cov=centered_full_cov,
@@ -253,11 +292,11 @@ def fit_gmm(
     coll = collective or Collective.single()
     device = prepared.device
     dtype = prepared.dtype
+    eps = 10.0 * torch.finfo(dtype).eps
     n_local = prepared.n_samples
     d = prepared.n_features
     k = num_components
-    chunk_size = batch_size if (batch_size is not None and batch_size > 0) else n_local
-    full_batch = (not coll.is_distributed) and prepared.on_device and chunk_size >= n_local
+    chunk_size = prepared.resolve_chunk_size(batch_size)
     acc_dtype = torch.float64 if device.type != "mps" else dtype
 
     n_total_t = coll.all_reduce_sum(torch.tensor(float(n_local), device=device, dtype=acc_dtype))
@@ -279,7 +318,6 @@ def fit_gmm(
     x2_full = prepared.ensure_x2() if covariance_type in ("diag", "spherical") else None
     x_norm2_full = prepared.ensure_x_norm2(chunk_size) if covariance_type == "spherical" else None
     xtx = prepared.ensure_xtx(chunk_size, collective=coll) if covariance_type == "tied" else None
-    x_mean = prepared.ensure_x_mean(chunk_size, collective=coll) if covariance_type == "full" else None
 
     prev_nll = float("inf")
     nll = float("inf")
@@ -291,111 +329,83 @@ def fit_gmm(
         for it in range(max_epochs):
             num_iter = it + 1
             log_priors = priors.clamp_min(1e-30).log()
+            old_means = means
 
-            if full_batch:
-                x_c = prepared.tensor
-                log_prob_comp = _log_normal(x_c, x2_full, x_norm2_full, means, precisions_cholesky, covariance_type)
+            nk = torch.zeros(k, device=device, dtype=dtype)
+            sum_x = torch.zeros((k, d), device=device, dtype=dtype)
+            sum_x2 = (
+                torch.zeros((k, d), device=device, dtype=dtype) if covariance_type in ("diag", "spherical") else None
+            )
+            centered_full_cov = (
+                torch.zeros((k, d, d), device=device, dtype=dtype) if covariance_type == "full" else None
+            )
+            nll_sum = torch.zeros((), device=device, dtype=acc_dtype)
+
+            for start, end, x_c in prepared.iter_chunks(chunk_size):
+                x2_c = x2_full[start:end] if x2_full is not None else None
+                xn2_c = x_norm2_full[start:end] if x_norm2_full is not None else None
+                log_prob_comp = _log_normal(x_c, x2_c, xn2_c, old_means, precisions_cholesky, covariance_type)
                 log_resp = log_prob_comp + log_priors
                 log_prob = torch.logsumexp(log_resp, dim=1, keepdim=True)
-                nll = float((-log_prob.mean()).item())
+                nll_sum.add_((-log_prob).sum(dtype=acc_dtype))
                 resp = (log_resp - log_prob).exp()
 
-                nk = resp.sum(dim=0)
-                nk_safe = nk.clamp_min(10.0 * torch.finfo(dtype).eps)
-                priors = nk_safe / nk_safe.sum()
-                means = resp.t().matmul(x_c) / nk_safe.unsqueeze(1)
-
+                nk.add_(resp.sum(dim=0))
+                sum_x.addmm_(resp.t(), x_c)
                 if covariance_type in ("diag", "spherical"):
-                    x_sq = x2_full if x2_full is not None else x_c.square()
-                    sum_x2 = resp.t().matmul(x_sq)
-                    covars = _finalize_covariances(
-                        covariance_type, covariance_regularization, nk_safe, means, sum_x2=sum_x2
-                    )
-                elif covariance_type == "tied":
-                    covars = _finalize_covariances(
-                        covariance_type, covariance_regularization, nk_safe, means, xtx=xtx, n_total=n_total
-                    )
-                else:  # full
-                    assert x_mean is not None
-                    centered_full_cov = torch.zeros((k, d, d), device=device, dtype=dtype)
-                    xc = x_c - x_mean
-                    buf = torch.empty_like(xc)
+                    assert sum_x2 is not None
+                    x_sq = x2_c if x2_c is not None else x_c.square()
+                    sum_x2.addmm_(resp.t(), x_sq)
+                elif covariance_type == "full":
+                    assert centered_full_cov is not None
+                    diff = torch.empty_like(x_c)
+                    buf = torch.empty_like(x_c)
                     for i in range(k):
-                        torch.mul(xc, resp[:, i : i + 1], out=buf)
-                        centered_full_cov[i].addmm_(buf.t(), xc)
-                    delta = means - x_mean.unsqueeze(0)
-                    centered_full_cov.sub_(nk_safe.view(k, 1, 1) * (delta.unsqueeze(2) * delta.unsqueeze(1)))
-                    covars = _finalize_covariances(
-                        covariance_type,
-                        covariance_regularization,
-                        nk_safe,
-                        means,
-                        centered_full_cov=centered_full_cov,
+                        torch.sub(x_c, old_means[i], out=diff)
+                        torch.mul(diff, resp[:, i : i + 1], out=buf)
+                        centered_full_cov[i].addmm_(buf.t(), diff)
+
+            coll.all_reduce_sum(nk)
+            coll.all_reduce_sum(sum_x)
+            if sum_x2 is not None:
+                coll.all_reduce_sum(sum_x2)
+            if centered_full_cov is not None:
+                coll.all_reduce_sum(centered_full_cov)
+            coll.all_reduce_sum(nll_sum)
+
+            nll = float((nll_sum / n_total).item())
+            if not math.isfinite(nll):
+                warnings.warn(
+                    f"GaussianMixture encountered non-finite NLL ({nll}) at iteration {num_iter}; stopping early.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                break
+
+            valid = nk > eps
+            nk_safe = nk.clamp_min(eps)
+            priors = nk_safe / nk_safe.sum()
+            means = old_means.clone()
+            if valid.any():
+                means[valid] = sum_x[valid] / nk[valid].unsqueeze(1)
+            if covariance_type == "full":
+                assert centered_full_cov is not None
+                if valid.any():
+                    delta = means[valid] - old_means[valid]
+                    centered_full_cov[valid] = centered_full_cov[valid] - nk[valid].view(-1, 1, 1) * (
+                        delta.unsqueeze(2) * delta.unsqueeze(1)
                     )
-            else:
-                nk = torch.zeros(k, device=device, dtype=dtype)
-                sum_x = torch.zeros((k, d), device=device, dtype=dtype)
-                sum_x2 = (
-                    torch.zeros((k, d), device=device, dtype=dtype)
-                    if covariance_type in ("diag", "spherical")
-                    else None
-                )
-                centered_full_cov = (
-                    torch.zeros((k, d, d), device=device, dtype=dtype) if covariance_type == "full" else None
-                )
-                nll_sum = torch.zeros((), device=device, dtype=acc_dtype)
-                old_means = means
 
-                for start, end, x_c in prepared.iter_chunks(chunk_size):
-                    x2_c = x2_full[start:end] if x2_full is not None else None
-                    xn2_c = x_norm2_full[start:end] if x_norm2_full is not None else None
-                    log_prob_comp = _log_normal(x_c, x2_c, xn2_c, old_means, precisions_cholesky, covariance_type)
-                    log_resp = log_prob_comp + log_priors
-                    log_prob = torch.logsumexp(log_resp, dim=1, keepdim=True)
-                    nll_sum.add_((-log_prob).sum(dtype=acc_dtype))
-                    resp = (log_resp - log_prob).exp()
-
-                    nk.add_(resp.sum(dim=0))
-                    sum_x.addmm_(resp.t(), x_c)
-                    if covariance_type in ("diag", "spherical"):
-                        assert sum_x2 is not None
-                        x_sq = x2_c if x2_c is not None else x_c.square()
-                        sum_x2.addmm_(resp.t(), x_sq)
-                    elif covariance_type == "full":
-                        assert centered_full_cov is not None and x_mean is not None
-                        xc = x_c - x_mean
-                        buf = torch.empty_like(xc)
-                        for i in range(k):
-                            torch.mul(xc, resp[:, i : i + 1], out=buf)
-                            centered_full_cov[i].addmm_(buf.t(), xc)
-
-                coll.all_reduce_sum(nk)
-                coll.all_reduce_sum(sum_x)
-                if sum_x2 is not None:
-                    coll.all_reduce_sum(sum_x2)
-                if centered_full_cov is not None:
-                    coll.all_reduce_sum(centered_full_cov)
-                coll.all_reduce_sum(nll_sum)
-
-                nll = float((nll_sum / n_total).item())
-                nk_safe = nk.clamp_min(10.0 * torch.finfo(dtype).eps)
-                priors = nk_safe / nk_safe.sum()
-                means = sum_x / nk_safe.unsqueeze(1)
-                if covariance_type == "full":
-                    assert centered_full_cov is not None and x_mean is not None
-                    delta = means - x_mean.unsqueeze(0)
-                    centered_full_cov.sub_(nk_safe.view(k, 1, 1) * (delta.unsqueeze(2) * delta.unsqueeze(1)))
-                covars = _finalize_covariances(
-                    covariance_type,
-                    covariance_regularization,
-                    nk_safe,
-                    means,
-                    sum_x2=sum_x2,
-                    xtx=xtx,
-                    n_total=n_total,
-                    centered_full_cov=centered_full_cov,
-                )
-
+            covars = _finalize_covariances(
+                covariance_type,
+                covariance_regularization,
+                nk,
+                means,
+                sum_x2=sum_x2,
+                xtx=xtx,
+                n_total=n_total,
+                centered_full_cov=centered_full_cov,
+            )
             precisions_cholesky = cholesky_precision(covars, covariance_type)  # type: ignore[arg-type]
             pbar.update(1, nll=nll)
 
@@ -506,7 +516,6 @@ def estimate_gaussian_covariances(
     device = data.device
     dtype = data.dtype
     nk = responsibilities.sum(dim=0)
-    nk_safe = nk.clamp_min(10.0 * torch.finfo(dtype).eps)
 
     sum_x2: torch.Tensor | None = None
     xtx: torch.Tensor | None = None
@@ -525,7 +534,7 @@ def estimate_gaussian_covariances(
     return _finalize_covariances(
         covariance_type,
         reg,
-        nk_safe,
+        nk,
         means,
         sum_x2=sum_x2,
         xtx=xtx,
