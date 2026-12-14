@@ -54,10 +54,10 @@ splitting the M-step across epochs.
 On the CODEX mouse spleen spatial embedding (`707,474 × 40` float32, `batch_size=65536`, `max_epochs=25`,
 24 fits across `K=4..9` × 4 seeds on a single NVIDIA RTX A4000, using `PreparedData` + `fit_predict`):
 
-| Covariance | TorchGMM 0.1.5 (Lightning) | Pure-PyTorch Engine | Speedup |
-| ---------- | -------------------------: | ------------------: | ------: |
-| `diag`     | 51.3 s                     | **6.4 s**           | **8.0× (−87.5%)** |
-| `full`     | 61.9 s                     | **18.7 s**          | **3.3× (−69.8%)** |
+| Covariance | TorchGMM 0.1.5 (Lightning) | Pure-PyTorch Engine |           Speedup |
+| ---------- | -------------------------: | ------------------: | ----------------: |
+| `diag`     |                     51.3 s |           **6.4 s** | **8.0× (−87.5%)** |
+| `full`     |                     61.9 s |          **18.7 s** | **3.3× (−69.8%)** |
 
 ## K-Means
 
