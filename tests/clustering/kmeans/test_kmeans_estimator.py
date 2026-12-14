@@ -126,3 +126,12 @@ def test_lloyd_preserves_close_points_with_distant_outlier():
     estimator = KMeans(3, init_strategy="random", accelerator="cpu").fit(x)
     torch.testing.assert_close(estimator.model_.centroids.sort(dim=0).values, x)
     assert estimator.inertia_ == 0
+
+
+def test_lloyd_expansion_guard():
+    from torchgmm.clustering.kmeans.engine import _expansion_is_stable
+
+    centroids = torch.tensor([[-1.0, 0.0], [1.0, 0.5], [0.0, 3.0]])
+    assert _expansion_is_stable(centroids, centroids.mean(dim=0))
+    spread = torch.tensor([[-201326592.0], [0.0], [1.0]])
+    assert not _expansion_is_stable(spread, spread.mean(dim=0))

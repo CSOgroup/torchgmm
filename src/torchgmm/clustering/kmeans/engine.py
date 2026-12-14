@@ -9,6 +9,26 @@ from torchgmm.base.runtime import make_progress_bar
 from .model import KMeansModel, KMeansModelConfig, centroid_distances
 
 
+def _expansion_is_stable(centroids: torch.Tensor, origin: torch.Tensor) -> bool:
+    """Whether ``|x|^2 - 2 x.c + |c|^2`` on centered data can still separate the centroids.
+
+    The expanded form costs one matrix multiplication per chunk but loses about
+    ``eps * |c|^2`` to rounding. Compare that error with the smallest squared distance
+    between distinct centroids and fall back to exact coordinate differences when they
+    would be indistinguishable (e.g. widely spread data with closely spaced clusters).
+    """
+    if centroids.shape[0] < 2:
+        return True
+    # Pairwise distances come from the original coordinates: centering itself can round
+    # nearby centroids together.
+    pairwise = torch.cdist(centroids, centroids, compute_mode="donot_use_mm_for_euclid_dist").square()
+    distinct = pairwise[pairwise > 0]
+    if distinct.numel() == 0:
+        return True
+    scale = (centroids - origin).square().sum(dim=1).amax()
+    return bool(torch.finfo(centroids.dtype).eps * scale <= 1e-3 * distinct.amin())
+
+
 def _sample_rank_and_broadcast(
     weights: torch.Tensor,
     collective: Collective,
@@ -161,6 +181,7 @@ def kmeans_lloyd(
         if convergence_tolerance != 0
         else 0.0
     )
+    origin = prepared.ensure_x_mean(chunk_size, coll)
     num_iter = 0
     converged = False
 
@@ -170,9 +191,17 @@ def kmeans_lloyd(
             num_iter = it + 1
             counts = torch.zeros(k, device=device, dtype=torch.int64)
             sums = torch.zeros_like(centroids)
+            # Center before expanding distances so translating the dataset does not erase the
+            # differences between centroids. The row norm cancels in argmin.
+            centers = centroids - origin
+            expand = _expansion_is_stable(centroids, origin)
+            norm2 = centers.square().sum(dim=1)
 
             for _, _, x_c in prepared.iter_chunks(chunk_size):
-                assign = centroid_distances(x_c, centroids).argmin(dim=1)
+                if expand:
+                    assign = torch.addmm(norm2, x_c - origin, centers.t(), alpha=-2).argmin(dim=1)
+                else:
+                    assign = centroid_distances(x_c, centroids).argmin(dim=1)
                 residual = x_c - centroids.index_select(0, assign)
                 counts.add_(torch.bincount(assign, minlength=k))
                 sums.index_add_(0, assign, residual)
