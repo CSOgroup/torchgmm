@@ -35,7 +35,12 @@ def jit_log_normal(
         projected = x.matmul(factors).reshape(x.size(0), k, d)
         projected.sub_(torch.bmm(means.unsqueeze(1), precisions_cholesky).squeeze(1))
         log_prob = projected.square_().sum(dim=-1)
-    elif covariance_type == "tied" and bool(((means - means[0]).abs() @ precisions_cholesky.abs()).amax() <= 16):
+    elif (
+        covariance_type == "tied"
+        # MPS has no backward kernel for direct-mode cdist; use the residual path under autograd.
+        and not (x.device.type == "mps" and torch.is_grad_enabled())
+        and bool(((means - means[0]).abs() @ precisions_cholesky.abs()).amax() <= 16)
+    ):
         # Center both projections on a common component when their spread is small
         # in whitened coordinates. Direct distances avoid an N x K x D temporary.
         projected_x = (x - means[0]).matmul(precisions_cholesky)
