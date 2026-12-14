@@ -151,7 +151,11 @@ class GaussianMixture(
 
     def fit_predict(self, data: TensorLike | PreparedData) -> torch.Tensor:
         """Fit the Gaussian mixture on ``data`` and return component predictions."""
-        if type(self).fit is not GaussianMixture.fit or type(self).predict is not GaussianMixture.predict:
+        if (
+            type(self).fit is not GaussianMixture.fit
+            or type(self).predict is not GaussianMixture.predict
+            or type(self).predict_proba is not GaussianMixture.predict
+        ):
             return self.fit(data).predict(data)
         labels = self._fit_with_runtime(data, return_labels=True)
         return self.predict(data) if labels is None else labels
@@ -169,7 +173,7 @@ class GaussianMixture(
 
     def _prepare_inference(self, data: TensorLike | PreparedData) -> tuple[PreparedData, int]:
         config = self.runtime_config(default_max_epochs=100).single_device()
-        prepared = PreparedData.from_array(data, config.device_for_rank(0), config.dtype)
+        prepared = PreparedData.from_array(data, config.device_for_rank(0), config.dtype, copy=False)
         chunk_size = prepared.resolve_chunk_size(self.batch_size, self.num_components)
         return prepared, chunk_size
 
@@ -180,9 +184,9 @@ class GaussianMixture(
     def score(self, data: TensorLike | PreparedData) -> float:
         """Compute the average negative log-likelihood (NLL) of ``data``."""
         prepared, chunk_size = self._prepare_inference(data)
-        _, nll = predict_proba_and_nll(prepared, self.model_, chunk_size, need_proba=False, need_nll=True)
+        _, nll = predict_proba_and_nll(prepared, self.model_, chunk_size, need_proba=False, reduce_nll=True)
         assert nll is not None
-        return float(nll.mean().item())
+        return float(nll.item())
 
     def score_samples(self, data: TensorLike | PreparedData) -> torch.Tensor:
         """Compute the per-datapoint negative log-likelihood (NLL) for ``data``."""
@@ -193,6 +197,8 @@ class GaussianMixture(
 
     def predict(self, data: TensorLike | PreparedData) -> torch.Tensor:
         """Compute the most likely component index for each datapoint."""
+        if type(self).predict_proba is not GaussianMixture.predict_proba:
+            return self.predict_proba(data).argmax(dim=1)
         prepared, chunk_size = self._prepare_inference(data)
         device = prepared.device
         dtype = prepared.dtype

@@ -12,6 +12,8 @@ def jit_log_normal(
     use_expansion: bool = False,
     x2: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if x.size(1) != means.size(1):
+        raise ValueError("Input feature count must match the fitted means.")
     # The fit loop can reuse matrix products when component locations are
     # small in standard deviation units. Otherwise, subtract before scaling.
     if use_expansion and covariance_type in ("diag", "spherical"):
@@ -33,6 +35,12 @@ def jit_log_normal(
         projected = x.matmul(factors).reshape(x.size(0), k, d)
         projected.sub_(torch.bmm(means.unsqueeze(1), precisions_cholesky).squeeze(1))
         log_prob = projected.square_().sum(dim=-1)
+    elif covariance_type == "tied" and bool(((means - means[0]).abs() @ precisions_cholesky.abs()).amax() <= 16):
+        # Center both projections on a common component when their spread is small
+        # in whitened coordinates. Direct distances avoid an N x K x D temporary.
+        projected_x = (x - means[0]).matmul(precisions_cholesky)
+        projected_means = (means - means[0]).matmul(precisions_cholesky)
+        log_prob = torch.cdist(projected_x, projected_means, compute_mode="donot_use_mm_for_euclid_dist").square_()
     else:
         log_prob = x.new_empty((x.size(0), means.size(0)))
         for i in range(means.size(0)):

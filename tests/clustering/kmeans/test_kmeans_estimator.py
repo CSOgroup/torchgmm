@@ -119,3 +119,10 @@ def test_offset_distances_and_inertia(batch_size):
     assert km.inertia_ == pytest.approx(0.25)
     assert torch.all(km.transform(data).amin(dim=1) == 0.5)
     assert torch.equal(km.predict(data), km.model_(data)[1])
+
+
+def test_lloyd_preserves_close_points_with_distant_outlier():
+    x = torch.tensor([[-201326592.0], [0.0], [1.0]])
+    estimator = KMeans(3, init_strategy="random", accelerator="cpu").fit(x)
+    torch.testing.assert_close(estimator.model_.centroids.sort(dim=0).values, x)
+    assert estimator.inertia_ == 0

@@ -161,7 +161,6 @@ def kmeans_lloyd(
         if convergence_tolerance != 0
         else 0.0
     )
-    origin = prepared.ensure_x_mean(chunk_size, coll)
     num_iter = 0
     converged = False
 
@@ -169,15 +168,11 @@ def kmeans_lloyd(
     try:
         for it in range(max_epochs):
             num_iter = it + 1
-            # Center before expanding distances so translating the dataset does not
-            # erase the differences between centroids. The row norm cancels in argmin.
-            centers = centroids - origin
-            norm2 = centers.square().sum(dim=1)
             counts = torch.zeros(k, device=device, dtype=torch.int64)
             sums = torch.zeros_like(centroids)
 
             for _, _, x_c in prepared.iter_chunks(chunk_size):
-                assign = torch.addmm(norm2, x_c - origin, centers.t(), alpha=-2).argmin(dim=1)
+                assign = centroid_distances(x_c, centroids).argmin(dim=1)
                 residual = x_c - centroids.index_select(0, assign)
                 counts.add_(torch.bincount(assign, minlength=k))
                 sums.index_add_(0, assign, residual)

@@ -279,3 +279,13 @@ def _assert_log_prob(actual: torch.Tensor, x: torch.Tensor, means: torch.Tensor,
     distribution = MultivariateNormal(means, covars)
     expected = distribution.log_prob(x.unsqueeze(1))
     assert torch.allclose(actual, expected, rtol=1e-3)
+
+
+@pytest.mark.parametrize("spread", [2.0, 2.0**27])
+def test_tied_scoring_matches_direct_residuals(spread):
+    means = torch.tensor([[spread, 0.0], [0.0, 0.0]])
+    x = torch.tensor([[1.0, 2.0], [spread, 1.0]])
+    factor = torch.tensor([[1.0, 0.5], [0.0, 1.0]])
+    actual = log_normal(x, means, factor, "tied")
+    expected = log_normal(x, means, factor.expand(2, -1, -1), "full")
+    torch.testing.assert_close(actual, expected)

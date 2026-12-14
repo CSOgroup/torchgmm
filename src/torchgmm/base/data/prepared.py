@@ -71,8 +71,7 @@ class PreparedData:
 
     Notes
     -----
-    - Source tensors wrapped in ``PreparedData`` should not be mutated in place while cached
-      statistics are reused.
+    - ``from_array`` takes a snapshot of raw input. Treat the prepared tensor as read-only.
     - When running inside an externally initialized ``torch.distributed`` process group (e.g.
       ``torchrun``), a ``PreparedData`` instance is treated as the caller's already-local shard
       on that rank.
@@ -94,8 +93,14 @@ class PreparedData:
         data: np.ndarray | torch.Tensor | Dataset[Any] | PreparedData,
         device: torch.device,
         dtype: torch.dtype,
+        *,
+        copy: bool = True,
     ) -> PreparedData:
-        """Prepare a dense array, tensor, or dataset on ``device`` with ``dtype`` (no-op if already prepared)."""
+        """Prepare raw data on ``device`` or reuse compatible prepared data.
+
+        Use ``copy=False`` only when the raw input will remain unchanged for the
+        lifetime of the prepared data, such as during a single estimator call.
+        """
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         if isinstance(data, PreparedData) and data.device == device and data.dtype == dtype:
@@ -104,15 +109,11 @@ class PreparedData:
         n_samples, n_features = int(t.shape[0]), int(t.shape[1])
         n_bytes = n_samples * n_features * t.element_size()
 
-        if t.device == device:
-            tensor = t.contiguous()
-            on_device = True
-        elif _can_hold_on_device(n_bytes, device):
-            tensor = t.to(device=device, non_blocking=False).contiguous()
-            on_device = True
+        on_device = t.device == device or _can_hold_on_device(n_bytes, device)
+        if on_device and t.device != device:
+            tensor = t.to(device=device).contiguous()
         else:
-            tensor = t.contiguous()
-            on_device = False
+            tensor = t.clone(memory_format=torch.contiguous_format) if copy else t.contiguous()
 
         return cls(
             tensor=tensor,
@@ -123,7 +124,9 @@ class PreparedData:
             n_features=n_features,
         )
 
-    def resolve_chunk_size(self, batch_size: int | None, num_components: int = 1) -> int:
+    def resolve_chunk_size(
+        self, batch_size: int | None, num_components: int = 1, *, full_covariance: bool = False
+    ) -> int:
         """Budget space for feature buffers and the per-component distances or responsibilities."""
         if batch_size is not None and batch_size > 0:
             return min(batch_size, self.n_samples)
@@ -132,7 +135,8 @@ class PreparedData:
             free, _ = torch.cuda.mem_get_info(self.device)
             budget = min(budget, free // 4)
         # Allow for a streamed input, centered and weighted residuals, and E-step temporaries.
-        row_bytes = (3 * self.n_features + 4 * num_components) * self.tensor.element_size()
+        projection = self.n_features * num_components if full_covariance else 0
+        row_bytes = (3 * self.n_features + 4 * num_components + projection) * self.tensor.element_size()
         return min(self.n_samples, max(1, budget // row_bytes))
 
     def iter_chunks(self, chunk_size: int) -> Iterator[tuple[int, int, torch.Tensor]]:
@@ -161,7 +165,7 @@ class PreparedData:
 
     def ensure_feature_var_mean(self, chunk_size: int, collective: Collective) -> float:
         """Return the mean population variance across features, used for Lloyd's tolerance."""
-        if self.feature_var_mean is None:
+        if collective.is_distributed or self.feature_var_mean is None:
             if not collective.is_distributed and self.on_device:
                 self.feature_var_mean = float(self.tensor.var(dim=0, unbiased=False).mean().item())
             else:
@@ -171,14 +175,15 @@ class PreparedData:
                 for _, _, chunk in self.iter_chunks(chunk_size):
                     scatter.add_((chunk - mean).square().sum(dtype=acc_dtype))
                 count = torch.tensor(self.n_samples * self.n_features, device=self.device, dtype=acc_dtype)
-                self.feature_var_mean = float(
-                    (collective.all_reduce_sum(scatter) / collective.all_reduce_sum(count)).item()
-                )
+                variance = float((collective.all_reduce_sum(scatter) / collective.all_reduce_sum(count)).item())
+                if collective.is_distributed:
+                    return variance
+                self.feature_var_mean = variance
         return self.feature_var_mean
 
     def ensure_x_mean(self, chunk_size: int, collective: Collective) -> torch.Tensor:
         """Return cached global feature mean vector on device."""
-        if self.x_mean is None:
+        if collective.is_distributed or self.x_mean is None:
             if not collective.is_distributed and self.on_device:
                 self.x_mean = self.tensor.mean(dim=0)
             else:
@@ -189,5 +194,8 @@ class PreparedData:
                 n_total = torch.tensor(float(self.n_samples), device=self.device, dtype=acc_dtype)
                 collective.all_reduce_sum(s)
                 collective.all_reduce_sum(n_total)
-                self.x_mean = (s / n_total).to(self.dtype)
+                mean = (s / n_total).to(self.dtype)
+                if collective.is_distributed:
+                    return mean
+                self.x_mean = mean
         return self.x_mean
