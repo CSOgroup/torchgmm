@@ -24,13 +24,49 @@ class KMeans(
     Model for clustering data into a predefined number of clusters via Lloyd's algorithm.
 
     Supports single CPU, single GPU, MPS, and multi-device DDP execution directly in PyTorch.
-    Hardware and execution options can be passed either as direct keyword arguments
-    (``accelerator``, ``devices``, ``max_epochs``, ``precision``, ``strategy``,
-    ``enable_progress_bar``) or via a legacy ``trainer_params`` dictionary.
+    Hardware and execution options can be passed either as direct keyword arguments or via a
+    legacy ``trainer_params`` dictionary.
+
+    Parameters
+    ----------
+    num_clusters
+        Number of clusters to form and centroids to generate.
+    init_strategy
+        Centroid initialization strategy (``"kmeans++"`` or ``"random"``).
+    convergence_tolerance
+        Relative convergence threshold on the Frobenius norm of centroid updates, scaled by the
+        mean per-feature variance of the data. Set to ``0`` to always run for ``max_epochs``.
+    batch_size
+        Number of datapoints per chunk during fitting and inference. If ``None``, uses the full
+        dataset when it fits on the target device, or an automatic bounded chunk size when
+        streaming from host memory.
+    max_epochs
+        Maximum number of Lloyd iterations (default: ``300``). Set to ``0`` to perform
+        initialization only.
+    accelerator
+        Target device selector: ``"auto"`` (CUDA, then MPS, then CPU), ``"cpu"``, ``"gpu"`` /
+        ``"cuda"``, ``"cuda:<index>"``, ``"mps"``, or a :class:`torch.device`.
+    devices
+        Device selection: ``"auto"`` (single device), ``1``, a positive integer count for local
+        DDP, ``-1`` / ``"all"`` for all visible CUDA devices, or a list of CUDA device indices.
+    precision
+        Floating-point precision: ``32`` / ``"32"`` / ``"32-true"`` / ``torch.float32`` or
+        ``64`` / ``"64"`` / ``"64-true"`` / ``torch.float64``.
+    strategy
+        Distributed launch strategy when ``devices > 1``: ``"auto"``, ``"ddp"``, ``"ddp_spawn"``,
+        or ``"ddp_fork"`` (CPU on Linux only). When ``torch.distributed`` is already initialized
+        (e.g. under ``torchrun``), the active process group is used automatically.
+    enable_progress_bar
+        Whether to show an optional ``tqdm`` progress bar on rank 0 during fitting.
+    trainer_params
+        Optional legacy dictionary of execution parameters (``accelerator``, ``devices``,
+        ``max_epochs``, ``precision``, ``strategy``, ``enable_progress_bar``). Direct keyword
+        arguments take precedence over entries in ``trainer_params``.
 
     See Also
     --------
-        :class:`KMeansModel`, :class:`KMeansModelConfig`
+        :class:`KMeansModel`, :class:`KMeansModelConfig`,
+        :class:`~torchgmm.base.data.PreparedData`
     """
 
     #: The fitted PyTorch module with all estimated parameters.

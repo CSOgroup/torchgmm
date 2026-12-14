@@ -59,13 +59,23 @@ _HOST_STREAM_TARGET_BYTES = 64 * 1024 * 1024
 
 @dataclass
 class PreparedData:
-    """Data prepared once on a target device (or host if too large) for reuse across repeated fits.
+    """
+    Data prepared once on a target device (or host if too large) for reuse across repeated fits.
 
-    Note:
-        For single-device multi-fit workflows (e.g. searching over ``K``), prepare once with
-        :meth:`from_array` and reuse across fits. When running inside an externally initialized
-        ``torch.distributed`` process group, a ``PreparedData`` instance is treated as the
-        caller's already-local shard on that rank.
+    For single-device multi-fit workflows (e.g. sweeping over the number of clusters ``K`` or
+    multiple random restarts), prepare the input once with :meth:`from_array` and pass the
+    resulting :class:`PreparedData` object to :meth:`~torchgmm.bayes.GaussianMixture.fit`,
+    :meth:`~torchgmm.bayes.GaussianMixture.fit_predict`, or
+    :meth:`~torchgmm.clustering.KMeans.fit` to avoid repeated host-to-device transfers and
+    recomputing derived statistics.
+
+    Notes
+    -----
+    - Source tensors wrapped in ``PreparedData`` should not be mutated in place while cached
+      statistics are reused.
+    - When running inside an externally initialized ``torch.distributed`` process group (e.g.
+      ``torchrun``), a ``PreparedData`` instance is treated as the caller's already-local shard
+      on that rank.
     """
 
     tensor: torch.Tensor

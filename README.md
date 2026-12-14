@@ -15,10 +15,9 @@ While PyCave implements additional models such as Markov Chains, TorchGMM focuse
 The models are implemented directly in [PyTorch](https://pytorch.org/), and provide an `Estimator` API
 that is compatible with [scikit-learn](https://scikit-learn.org/stable/).
 
-For Gaussian mixture model, TorchGMM allows for 100x speed ups when using a GPU and enables to train
-on markedly larger datasets via mini-batch training. The full suite of benchmarks run to compare
-TorchGMM models against scikit-learn models is available on the
-[documentation website](https://pycave.borchero.com/sites/benchmark.html).
+For Gaussian mixture models, TorchGMM runs directly on CPU, GPU, MPS, or distributed workers and
+enables training on large datasets via single-pass mini-batch EM. See the
+[benchmark documentation](https://torchgmm.readthedocs.io/en/latest/benchmark.html) for details.
 
 ## Features
 
@@ -31,7 +30,8 @@ TorchGMM models against scikit-learn models is available on the
 
 ## Getting started
 
-Please refer to the documentation. In particular, the [API documentation](https://pycave.borchero.com/sites/api.html)
+Please refer to the [documentation](https://torchgmm.readthedocs.io/), in particular the
+[API reference](https://torchgmm.readthedocs.io/en/latest/api.html).
 
 ### Requirements
 
@@ -78,6 +78,24 @@ Due to the high-level estimator API, the usage for all machine learning models i
 documentation provides more detailed information about parameters that can be passed to estimators
 and which methods are available.
 
+### Reusing Prepared Data Across Multiple Fits
+
+When fitting many models on the same dataset (e.g. searching over the number of clusters `K` or
+multiple random restarts), prepare the input once with `PreparedData` and call `fit_predict` to
+avoid repeated CPU-to-GPU transfers:
+
+```python
+import torch
+from torchgmm.base.data import PreparedData
+from torchgmm.bayes import GaussianMixture
+
+X_prepared = PreparedData.from_array(X, torch.device("cuda:0"), torch.float32)
+
+for k in range(2, 10):
+    gmm = GaussianMixture(k, covariance_type="full", accelerator="gpu", max_epochs=50)
+    labels = gmm.fit_predict(X_prepared)
+```
+
 ### GPU and Distributed Training
 
 Hardware and execution options can be passed directly to the estimator initializer (legacy `trainer_params`
@@ -120,8 +138,9 @@ For multiple nodes, use the same script with your cluster's rendezvous settings.
 
 Currently, TorchGMM implements two different models:
 
-- [GaussianMixture](https://pycave.borchero.com/sites/generated/bayes/gmm/pycave.bayes.GaussianMixture.html)
-- [K-Means](https://pycave.borchero.com/sites/generated/clustering/kmeans/pycave.clustering.KMeans.html)
+- [GaussianMixture](https://torchgmm.readthedocs.io/en/latest/generated/torchgmm.bayes.GaussianMixture.html)
+- [K-Means](https://torchgmm.readthedocs.io/en/latest/generated/torchgmm.clustering.KMeans.html)
+- [PreparedData](https://torchgmm.readthedocs.io/en/latest/generated/torchgmm.base.data.PreparedData.html)
 
 ## Contribution
 
@@ -129,4 +148,4 @@ If you found a bug or you want to propose a new feature, please use the [issue t
 
 ## License
 
-TorchGMM is licensed under the [MIT License](https://github.com/marcovarrone/torchgmm/blob/main/LICENSE).
+TorchGMM is licensed under the [MIT License](https://github.com/CSOgroup/torchgmm/blob/main/LICENSE).
