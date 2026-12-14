@@ -298,3 +298,18 @@ def test_log_normal_tied_supports_input_gradients():
     # d/dx of -0.5 * ((x - 0)^2 + (x - 1)^2) at x = 2.
     assert x.grad is not None
     assert x.grad.item() == pytest.approx(-3.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_log_normal_tied_half_precision(dtype):
+    x = torch.tensor([[2.0]], dtype=dtype)
+    means = torch.tensor([[0.0], [1.0]], dtype=dtype)
+    expected = log_normal(x.float(), means.float(), torch.tensor([[1.0]]), "tied")
+    actual = log_normal(x, means, torch.tensor([[1.0]], dtype=dtype), "tied")
+    torch.testing.assert_close(actual.float(), expected, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("covariance_type", ["diag", "spherical"])
+def test_covariance_from_large_precision_is_nonzero(covariance_type):
+    precisions = torch.tensor([[1e20]]) if covariance_type == "diag" else torch.tensor([1e20])
+    assert (covariance(precisions, covariance_type) > 0).all()

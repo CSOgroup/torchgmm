@@ -37,6 +37,8 @@ def jit_log_normal(
         log_prob = projected.square_().sum(dim=-1)
     elif (
         covariance_type == "tied"
+        # cdist does not support half precision.
+        and x.dtype in (torch.float32, torch.float64)
         # MPS has no backward kernel for direct-mode cdist; use the residual path under autograd.
         and not (x.device.type == "mps" and torch.is_grad_enabled())
         and bool(((means - means[0]).abs() @ precisions_cholesky.abs()).amax() <= 16)

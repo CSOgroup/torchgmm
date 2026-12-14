@@ -9,24 +9,48 @@ from torchgmm.base.runtime import make_progress_bar
 from .model import KMeansModel, KMeansModelConfig, centroid_distances
 
 
-def _expansion_is_stable(centroids: torch.Tensor, origin: torch.Tensor) -> bool:
+def _matmul_eps(dtype: torch.dtype) -> float:
+    """Relative rounding error of a matrix multiplication in ``dtype`` under current settings."""
+    eps = torch.finfo(dtype).eps
+    if dtype == torch.float32:
+        # Reduced-precision float32 matmuls: TF32 keeps 10 mantissa bits, bfloat16 keeps 7.
+        precision = torch.get_float32_matmul_precision()
+        if precision == "medium":
+            eps = max(eps, 2.0**-7)
+        elif precision == "high":  # Also reported when ``torch.backends.cuda.matmul.allow_tf32`` is set.
+            eps = max(eps, 2.0**-10)
+    return eps
+
+
+def _expansion_is_stable(centroids: torch.Tensor, origin: torch.Tensor, block_size: int = 2**22) -> bool:
     """Whether ``|x|^2 - 2 x.c + |c|^2`` on centered data can still separate the centroids.
 
     The expanded form costs one matrix multiplication per chunk but loses about
-    ``eps * |c|^2`` to rounding. Compare that error with the smallest squared distance
-    between distinct centroids and fall back to exact coordinate differences when they
-    would be indistinguishable (e.g. widely spread data with closely spaced clusters).
+    ``eps * |c|^2`` to rounding, where ``eps`` reflects reduced-precision (e.g. TF32) matmuls.
+    Compare that error with the smallest squared distance between distinct centroids and fall
+    back to exact coordinate differences when they would be indistinguishable (e.g. widely
+    spread data with closely spaced clusters) or when the distances are not finite.
     """
-    if centroids.shape[0] < 2:
-        return True
-    # Pairwise distances come from the original coordinates: centering itself can round
-    # nearby centroids together.
-    pairwise = torch.cdist(centroids, centroids, compute_mode="donot_use_mm_for_euclid_dist").square()
-    distinct = pairwise[pairwise > 0]
-    if distinct.numel() == 0:
+    k = centroids.shape[0]
+    if k < 2:
         return True
     scale = (centroids - origin).square().sum(dim=1).amax()
-    return bool(torch.finfo(centroids.dtype).eps * scale <= 1e-3 * distinct.amin())
+    # Pairwise distances come from the original coordinates: centering itself can round
+    # nearby centroids together. Rows are processed in blocks to bound the K x K workspace.
+    min_sep = torch.full((), float("inf"), device=centroids.device, dtype=centroids.dtype)
+    finite = torch.isfinite(scale)
+    rows = max(1, block_size // k)
+    for start in range(0, k, rows):
+        block = torch.cdist(
+            centroids[start : start + rows], centroids, compute_mode="donot_use_mm_for_euclid_dist"
+        ).square()
+        finite = finite & torch.isfinite(block).all()
+        min_sep = torch.minimum(min_sep, torch.where(block > 0, block, min_sep).amin())
+    if not bool(finite):
+        return False
+    if bool(torch.isinf(min_sep)):
+        return True  # All centroids coincide.
+    return bool(_matmul_eps(centroids.dtype) * scale <= 1e-3 * min_sep)
 
 
 def _sample_rank_and_broadcast(

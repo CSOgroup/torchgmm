@@ -135,3 +135,46 @@ def test_lloyd_expansion_guard():
     assert _expansion_is_stable(centroids, centroids.mean(dim=0))
     spread = torch.tensor([[-201326592.0], [0.0], [1.0]])
     assert not _expansion_is_stable(spread, spread.mean(dim=0))
+    # Distances that overflow cannot be compared after expansion.
+    huge = torch.tensor([[0.0], [1.9e19], [3.8e19]])
+    assert not _expansion_is_stable(huge, huge.mean(dim=0))
+    # Coincident centroids are trivially separable.
+    assert _expansion_is_stable(torch.zeros(3, 2), torch.zeros(2))
+
+
+def test_lloyd_expansion_guard_blocks_match():
+    from torchgmm.clustering.kmeans.engine import _expansion_is_stable
+
+    torch.manual_seed(0)
+    for centroids in (torch.randn(50, 3), torch.tensor([[0.0], [1.0], [1e5], [1e5 + 1e-2]])):
+        origin = centroids.mean(dim=0)
+        assert _expansion_is_stable(centroids, origin) == _expansion_is_stable(centroids, origin, block_size=7)
+
+
+def test_lloyd_expansion_guard_accounts_for_tf32():
+    from torchgmm.clustering.kmeans.engine import _expansion_is_stable
+
+    centroids = torch.tensor([[0.0], [1.01], [90.0], [92.0], [94.0], [96.0], [98.0], [100.0]])
+    origin = centroids.mean(dim=0)
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        assert _expansion_is_stable(centroids, origin)
+        torch.set_float32_matmul_precision("high")
+        assert not _expansion_is_stable(centroids, origin)
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_lloyd_tf32_keeps_distinct_points():
+    x = torch.zeros(8192, 64, device="cuda")
+    x[:, 0] = torch.tensor([0.0, 1.01, 90.0, 92.0, 94.0, 96.0, 98.0, 100.0], device="cuda").repeat(1024)
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("high")
+        torch.manual_seed(42)
+        estimator = KMeans(8, accelerator="cuda", max_epochs=25, enable_progress_bar=False).fit(x)
+    finally:
+        torch.set_float32_matmul_precision(previous)
+    assert estimator.inertia_ == pytest.approx(0.0, abs=1e-6)
