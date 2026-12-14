@@ -320,6 +320,18 @@ def test_fit_predict_honors_overrides():
     assert model.received is data
 
 
+def test_fit_predict_uses_single_pass_without_overrides(monkeypatch):
+    data = torch.randn(100, 3)
+    estimator = GaussianMixture(2, accelerator="cpu", max_epochs=3)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("fit_predict should not call predict after fitting")
+
+    monkeypatch.setattr(estimator, "predict", fail)
+    labels = estimator.fit_predict(data)
+    assert labels.shape == (100,)
+
+
 def test_distant_initial_center_preserves_scatter():
     x = torch.tensor([[-1.0], [1.0]])
     model = (

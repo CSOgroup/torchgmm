@@ -154,7 +154,7 @@ class GaussianMixture(
         if (
             type(self).fit is not GaussianMixture.fit
             or type(self).predict is not GaussianMixture.predict
-            or type(self).predict_proba is not GaussianMixture.predict
+            or type(self).predict_proba is not GaussianMixture.predict_proba
         ):
             return self.fit(data).predict(data)
         labels = self._fit_with_runtime(data, return_labels=True)

@@ -71,7 +71,12 @@ class PreparedData:
 
     Notes
     -----
-    - ``from_array`` takes a snapshot of raw input. Treat the prepared tensor as read-only.
+    - By default, ``from_array`` takes a snapshot of raw input, so later in-place changes to
+      the source array do not affect the prepared data or its cached statistics. For data
+      kept on the host (or already on the target device) this holds a second copy in memory;
+      pass ``copy=False`` to avoid it when the source will not be modified.
+    - Treat the prepared tensor itself as read-only: cached statistics are not invalidated if
+      it is modified in place.
     - When running inside an externally initialized ``torch.distributed`` process group (e.g.
       ``torchrun``), a ``PreparedData`` instance is treated as the caller's already-local shard
       on that rank.
@@ -98,8 +103,28 @@ class PreparedData:
     ) -> PreparedData:
         """Prepare raw data on ``device`` or reuse compatible prepared data.
 
-        Use ``copy=False`` only when the raw input will remain unchanged for the
-        lifetime of the prepared data, such as during a single estimator call.
+        Parameters
+        ----------
+        data
+            A 2D array or tensor of shape ``(n_samples, n_features)``, a dataset yielding such
+            rows, or an existing :class:`PreparedData`. A :class:`PreparedData` already on
+            ``device`` with ``dtype`` is returned unchanged.
+        device
+            The target device. ``cuda`` without an index resolves to the current CUDA device.
+            Data that does not fit in device memory stays on the host and is streamed in chunks.
+        dtype
+            The floating-point dtype of the prepared tensor.
+        copy
+            Whether to copy input that would otherwise share memory with ``data``. Inputs moved
+            to another device or converted to another dtype are always copied. Use
+            ``copy=False`` only when ``data`` will not be modified while the prepared data is
+            in use (e.g. within a single estimator call); this avoids holding a second copy
+            of large host-resident arrays.
+
+        Returns
+        -------
+        PreparedData
+            The prepared data.
         """
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
