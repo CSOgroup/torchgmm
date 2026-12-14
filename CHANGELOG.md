@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning][].
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
 ### Added
 
 - Unified pure-PyTorch engine for `GaussianMixture` and `KMeans` supporting CPU, single GPU, MPS, and distributed multi-device training via `torch.distributed` ([#28](https://github.com/CSOgroup/torchgmm/pull/28)).
