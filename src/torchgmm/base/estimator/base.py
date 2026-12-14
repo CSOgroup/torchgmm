@@ -21,6 +21,19 @@ T = TypeVar("T")
 logger = logging.getLogger(__name__)
 
 
+def _fitted_annotations(cls: type) -> dict[str, Any]:
+    """Return the annotations of the nearest class in the MRO that declares any.
+
+    ``instance.__annotations__`` is not available on Python 3.14 (PEP 649) for classes that
+    declare no annotations themselves, so walk the MRO explicitly.
+    """
+    for klass in cls.__mro__:
+        annotations = inspect.get_annotations(klass)
+        if annotations:
+            return annotations
+    return {}
+
+
 class BaseEstimator(ABC):
     """
     Base estimator class that all estimators should inherit from.
@@ -85,7 +98,7 @@ class BaseEstimator(ABC):
     @property
     def persistent_attributes(self) -> list[str]:
         """Returns the list of fitted attributes that ought to be saved and loaded."""
-        return list(self.__annotations__.keys())
+        return list(_fitted_annotations(type(self)))
 
     def save(self, path: PathType) -> None:
         """Saves the estimator to the provided directory."""
@@ -204,6 +217,6 @@ class BaseEstimator(ABC):
     def __getattr__(self, key: str) -> Any:
         if key in self.__dict__:
             return self.__dict__[key]
-        if key.endswith("_") and not key.endswith("__") and key in self.__annotations__:
+        if key.endswith("_") and not key.endswith("__") and key in _fitted_annotations(type(self)):
             raise NotFittedError(f"`{self.__class__.__name__}` has not been fitted yet")
         raise AttributeError(f"Attribute `{key}` does not exist on type `{self.__class__.__name__}`.")

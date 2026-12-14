@@ -89,7 +89,7 @@ def _distributed_worker(
         # Derive per-rank RNG seed deterministically from the parent's RNG state
         torch.manual_seed((base_seed + rank) % (2**63 - 1))
         local_tensor = _shard_tensor_for_rank(full_tensor, rank, world_size)
-        prepared = PreparedData.from_array(local_tensor, device, config.dtype)
+        prepared = PreparedData.from_array(local_tensor, device, config.dtype, copy=False)
         collective = Collective(rank=rank, world_size=world_size)
         out = fn(prepared, collective=collective, **kwargs)
         if rank == 0:
@@ -112,11 +112,11 @@ def run_with_runtime(
         collective = Collective.from_dist()
         device = config.device_for_external_rank()
         if isinstance(data, PreparedData):
-            prepared = PreparedData.from_array(data, device, config.dtype)
+            prepared = PreparedData.from_array(data, device, config.dtype, copy=False)
         else:
             tensor = as_tensor(data, config.dtype)
             local = _shard_tensor_for_rank(tensor, collective.rank, collective.world_size)
-            prepared = PreparedData.from_array(local, device, config.dtype)
+            prepared = PreparedData.from_array(local, device, config.dtype, copy=False)
         return fn(prepared, collective=collective, **kwargs)
 
     if int(os.environ.get("WORLD_SIZE", "1")) > 1:
@@ -130,7 +130,7 @@ def run_with_runtime(
     # Case 2: Single-device fast path (zero multiprocessing overhead)
     if config.world_size == 1:
         device = config.device_for_rank(0)
-        prepared = PreparedData.from_array(data, device, config.dtype)
+        prepared = PreparedData.from_array(data, device, config.dtype, copy=False)
         return fn(prepared, collective=Collective.single(), **kwargs)
 
     # Case 3: Local multi-device launch via torch.multiprocessing.start_processes + FileStore

@@ -4,7 +4,7 @@ from typing import Any, Generic, TypeVar
 from torchgmm.base.nn._protocols import ConfigurableModule
 from torchgmm.base.utils import get_generic_type
 
-from .base import BaseEstimator
+from .base import BaseEstimator, _fitted_annotations
 from .exception import NotFittedError
 
 M = TypeVar("M", bound=ConfigurableModule)  # type: ignore
@@ -31,12 +31,19 @@ class ConfigurableBaseEstimator(BaseEstimator, Generic[M]):
         self.model_.save(path / "model")
 
     def load_attributes(self, path: Path) -> None:
-        # First, load simple attributes
-        super().load_attributes(path)
+        # Estimators without fitted attributes besides the model save no scalar attributes file.
+        model_only = set(_fitted_annotations(type(self))) <= {"model_"}
+        has_attributes = (path / "attributes.json").exists() or (path / "attributes.pickle").exists()
+        if has_attributes or not model_only or not (path / "model").is_dir():
+            super().load_attributes(path)
 
         # Then, load the model
         model_cls = get_generic_type(self.__class__, ConfigurableBaseEstimator)
-        self.model_ = model_cls.load(path / "model")  # type: ignore
+        try:
+            self.model_ = model_cls.load(path / "model")  # type: ignore
+        except FileNotFoundError as error:
+            # BaseEstimator.load treats missing scalar attributes as an unfitted estimator.
+            raise RuntimeError(f"Incomplete model checkpoint at {path / 'model'}") from error
 
     def __getattr__(self, key: str) -> Any:
         try:

@@ -20,6 +20,8 @@ def _can_expand(means: torch.Tensor, precisions: torch.Tensor, covariance_type: 
     """Avoid subtracting large, nearly equal terms in the quadratic and the variance."""
     if covariance_type == "tied":
         return False
+    if covariance_type in ("diag", "spherical") and not torch.isfinite(precisions.square()).all():
+        return False
     if covariance_type == "full":
         scaled = torch.bmm(means.abs().unsqueeze(1), precisions.abs())
     elif covariance_type == "diag":
@@ -144,7 +146,22 @@ def _init_gmm_params(
                 centers, _, _ = kmeans_lloyd(
                     prepared, centers, chunk_size, max_epochs=kmeans_max_epochs, collective=collective
                 )
-        moments = _Moments(centers, covariance_type)
+        reference = centers
+        if init_means is not None:
+            # Supplied centers define the partition but can be far from its observations.
+            dtype = torch.float64 if prepared.device.type != "mps" else prepared.dtype
+            sums = centers.new_zeros(centers.shape, dtype=dtype)
+            counts = centers.new_zeros(k, dtype=torch.int64)
+            for _, _, x in prepared.iter_chunks(chunk_size):
+                labels = centroid_distances(x, centers).argmin(dim=1)
+                sums.index_add_(0, labels, x.to(dtype))
+                counts.add_(torch.bincount(labels, minlength=k))
+            collective.all_reduce_sum(sums)
+            collective.all_reduce_sum(counts)
+            assigned_means = (sums / counts.clamp_min(1)[:, None]).to(centers)
+            valid = (counts[:, None] > 0) & torch.isfinite(assigned_means)
+            reference = torch.where(valid, assigned_means, centers)
+        moments = _Moments(reference, covariance_type)
         for _, _, x in prepared.iter_chunks(chunk_size):
             moments.add_assigned(x, centroid_distances(x, centers).argmin(dim=1))
         priors, means, covars = moments.finalize(collective, reg, update_means=init_means is not None)
@@ -170,7 +187,7 @@ def fit_gmm(
 ) -> tuple[GaussianMixtureModel, bool, int, float, torch.Tensor | None]:
     """Fit a mixture with one pass over the local data per EM iteration."""
     coll = collective or Collective.single()
-    chunk_size = prepared.resolve_chunk_size(batch_size, num_components)
+    chunk_size = prepared.resolve_chunk_size(batch_size, num_components, full_covariance=covariance_type == "full")
     acc_dtype = torch.float64 if prepared.device.type != "mps" else prepared.dtype
     count = torch.tensor(prepared.n_samples, device=prepared.device, dtype=acc_dtype)
     n_total = coll.all_reduce_sum(count)
@@ -267,22 +284,32 @@ def predict_proba_and_nll(
     *,
     need_proba: bool = True,
     need_nll: bool = True,
+    reduce_nll: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Compute assignment probabilities and/or per-sample NLL on the target device."""
+    """Compute probabilities and per-sample NLL, or reduce NLL to its mean on the target device."""
     n = prepared.n_samples
     k = model.config.num_components
     log_priors = model.component_probs.to(prepared.device, prepared.dtype).log()
     means = model.means.to(prepared.device, prepared.dtype)
     precisions = model.precisions_cholesky.to(prepared.device, prepared.dtype)
     probs_out = torch.empty((n, k), dtype=prepared.dtype) if need_proba else None
-    nll_out = torch.empty(n, dtype=prepared.dtype) if need_nll else None
+    if reduce_nll:
+        dtype = torch.float64 if prepared.device.type != "mps" else prepared.dtype
+        nll_out = torch.zeros((), device=prepared.device, dtype=dtype)
+    else:
+        nll_out = torch.empty(n, dtype=prepared.dtype) if need_nll else None
     for start, end, x in prepared.iter_chunks(chunk_size):
         log_joint = log_normal(x, means, precisions, model.config.covariance_type) + log_priors
         log_prob = log_joint.logsumexp(dim=1, keepdim=True)
         if probs_out is not None:
             probs_out[start:end] = (log_joint - log_prob).exp().cpu()
         if nll_out is not None:
-            nll_out[start:end] = -log_prob.squeeze(1).cpu()
+            if reduce_nll:
+                nll_out.sub_(log_prob.sum(dtype=nll_out.dtype))
+            else:
+                nll_out[start:end] = -log_prob.squeeze(1).cpu()
+    if reduce_nll and nll_out is not None:
+        nll_out.div_(n)
     return probs_out, nll_out
 
 

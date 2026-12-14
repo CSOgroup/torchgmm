@@ -134,7 +134,7 @@ class KMeans(
 
     def _prepare_inference(self, data: TensorLike | PreparedData) -> tuple[PreparedData, int]:
         config = self.runtime_config(default_max_epochs=300).single_device()
-        prepared = PreparedData.from_array(data, config.device_for_rank(0), config.dtype)
+        prepared = PreparedData.from_array(data, config.device_for_rank(0), config.dtype, copy=False)
         chunk_size = prepared.resolve_chunk_size(self.batch_size, self.num_clusters)
         return prepared, chunk_size
 

@@ -318,3 +318,88 @@ def test_fit_predict_honors_overrides():
     model = CustomMixture(1, accelerator="cpu")
     assert torch.all(model.fit_predict(data) == 1)
     assert model.received is data
+
+
+def test_fit_predict_uses_single_pass_without_overrides(monkeypatch):
+    data = torch.randn(100, 3)
+    estimator = GaussianMixture(2, accelerator="cpu", max_epochs=3)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("fit_predict should not call predict after fitting")
+
+    monkeypatch.setattr(estimator, "predict", fail)
+    labels = estimator.fit_predict(data)
+    assert labels.shape == (100,)
+
+
+def test_distant_initial_center_preserves_scatter():
+    x = torch.tensor([[-1.0], [1.0]])
+    model = (
+        GaussianMixture(
+            1,
+            covariance_type="full",
+            init_means=torch.tensor([[2.0**27]]),
+            max_epochs=0,
+            accelerator="cpu",
+            batch_size=1,
+        )
+        .fit(x)
+        .model_
+    )
+    assert model.means.item() == 0
+    assert model.covariances.item() == pytest.approx(1 + 1e-6)
+
+
+def test_predict_proba_override_controls_labels():
+    class Reversed(GaussianMixture):
+        def predict_proba(self, data):
+            return super().predict_proba(data).flip(1)
+
+    x = torch.tensor([[-2.0], [-1.0], [1.0], [2.0]])
+    estimator = Reversed(2, init_means=x[[0, 3]], accelerator="cpu")
+    labels = estimator.fit_predict(x)
+    expected = estimator.predict_proba(x).argmax(1)
+    assert torch.equal(labels, expected)
+    assert torch.equal(estimator.predict(x), expected)
+
+
+def test_streaming_score_and_feature_check():
+    x = torch.arange(10, dtype=torch.float32).reshape(5, 2)
+    estimator = GaussianMixture(1, covariance_type="diag", batch_size=2, accelerator="cpu").fit(x)
+    assert estimator.score(x) == pytest.approx(estimator.score_samples(x).mean().item())
+    with pytest.raises(ValueError, match="feature count"):
+        estimator.predict(x[:, :1])
+
+
+@pytest.mark.parametrize("covariance_type", ["diag", "spherical"])
+def test_precision_overflow_disables_expansion(covariance_type):
+    from torchgmm.bayes.gmm.engine import _can_expand
+
+    shape = (1, 1) if covariance_type == "diag" else (1,)
+    assert not _can_expand(torch.zeros(1, 1), torch.full(shape, 1e20), covariance_type)
+
+
+def test_overflowing_initial_reference_stays_finite():
+    x = torch.tensor([[1e308], [1e308]], dtype=torch.float64)
+    model = (
+        GaussianMixture(
+            1,
+            init_means=torch.tensor([[1e308]], dtype=torch.float64),
+            max_epochs=0,
+            precision=64,
+            accelerator="cpu",
+            batch_size=1,
+        )
+        .fit(x)
+        .model_
+    )
+    assert torch.isfinite(model.means).all()
+    assert torch.isfinite(model.covariances).all()
+
+
+def test_load_without_attributes_file_warns(tmp_path):
+    estimator = GaussianMixture(1, accelerator="cpu", max_epochs=2).fit(torch.randn(20, 2))
+    estimator.save(tmp_path)
+    (tmp_path / "attributes.json").unlink()
+    with pytest.warns(UserWarning, match="Failed to read fitted attributes"):
+        GaussianMixture.load(tmp_path)

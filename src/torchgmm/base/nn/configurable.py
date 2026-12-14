@@ -161,10 +161,10 @@ class Configurable(Generic[C_co]):
 
 def _restore_parameters(model: nn.Module, state_dict: dict[str, torch.Tensor]) -> None:
     # load_state_dict casts incoming values to the module's current buffer dtype.
-    for value in state_dict.values():
-        if isinstance(value, torch.Tensor) and value.is_floating_point():
-            model.to(dtype=value.dtype)
-            break
+    for name, target in model.state_dict(keep_vars=True).items():
+        value = state_dict.get(name)
+        if isinstance(value, torch.Tensor) and value.is_floating_point() and target.dtype != value.dtype:
+            target.data = target.data.to(dtype=value.dtype)
     model.load_state_dict(state_dict)
 
 

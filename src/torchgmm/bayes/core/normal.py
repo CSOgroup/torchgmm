@@ -60,7 +60,8 @@ def covariance(cholesky_precisions: torch.Tensor, covariance_type: CovarianceTyp
         return torch.bmm(choleksy_covars.transpose(1, 2), choleksy_covars)
 
     # "Simple" kind of covariance
-    return (cholesky_precisions**2).reciprocal()
+    # Invert before squaring so large precisions do not overflow to a zero covariance.
+    return cholesky_precisions.reciprocal().square()
 
 
 def log_normal(

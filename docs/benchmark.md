@@ -52,7 +52,10 @@ splitting the M-step across epochs.
 ### Pure-PyTorch Engine Benchmark (CODEX Mouse Spleen)
 
 On the CODEX mouse spleen spatial embedding (`707,474 × 40` float32, `batch_size=65536`, `max_epochs=25`,
-24 fits across `K=4..9` × 4 seeds on a single NVIDIA RTX A4000, using `PreparedData` + `fit_predict`):
+24 fits across `K=4..9` × 4 seeds on a single NVIDIA RTX A4000), TorchGMM 0.1.5 ran
+`fit` followed by `predict` for each fit. The pure-PyTorch engine shared one `PreparedData`
+instance across fits and used `fit_predict`. Timings include data preparation. Each workflow
+stopped at convergence or the epoch limit, so iteration counts could differ.
 
 | Covariance | TorchGMM 0.1.5 (Lightning) | Pure-PyTorch Engine |           Speedup |
 | ---------- | -------------------------: | ------------------: | ----------------: |
