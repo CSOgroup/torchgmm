@@ -23,3 +23,15 @@
 
     clustering.KMeans
 ```
+
+## Data Preparation
+
+```{eval-rst}
+.. module:: torchgmm.base.data
+.. currentmodule:: torchgmm
+
+.. autosummary::
+    :toctree: generated
+
+    base.data.PreparedData
+```

@@ -26,11 +26,9 @@ classifiers = [
 dependencies = [
   "anndata",
   "numpy>=1.20.3",
-  "pytorch-lightning>=2",
   # for debug logging (referenced from the issue template)
   "session-info2",
   "torch>1.11",
-  "torchmetrics>=0.6",
 ]
 # https://docs.pypi.org/project_metadata/#project-urls
 urls.Documentation = "https://torchgmm.readthedocs.io/"

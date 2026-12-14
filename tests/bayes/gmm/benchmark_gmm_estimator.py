@@ -1,7 +1,7 @@
 # pylint: disable=missing-function-docstring
 
+import numpy as np
 import pytest
-import pytorch_lightning as pl
 import torch
 from pytest_benchmark.fixture import BenchmarkFixture  # type: ignore
 from sklearn.mixture import GaussianMixture as SklearnGaussianMixture  # type: ignore
@@ -30,7 +30,8 @@ def test_sklearn(
     num_components: int,
     covariance_type: CovarianceType,
 ):
-    pl.seed_everything(0)
+    torch.manual_seed(0)
+    np.random.seed(0)
     data, means = sample_gmm(num_datapoints, num_features, num_components, covariance_type)
 
     estimator = SklearnGaussianMixture(
@@ -73,7 +74,8 @@ def test_torchgmm(
     covariance_type: CovarianceType,
     batch_size: int | None,
 ):
-    pl.seed_everything(0)
+    torch.manual_seed(0)
+    np.random.seed(0)
     data, means = sample_gmm(num_datapoints, num_features, num_components, covariance_type)
 
     estimator = GaussianMixture(
@@ -119,7 +121,8 @@ def test_torchgmm_gpu(
     # Initialize GPU
     torch.empty(1, device="cuda:0")
 
-    pl.seed_everything(0)
+    torch.manual_seed(0)
+    np.random.seed(0)
     data, means = sample_gmm(num_datapoints, num_features, num_components, covariance_type)
 
     estimator = GaussianMixture(

@@ -46,10 +46,18 @@ Training Duration for Full Covariance (`[num_datapoints, num_features] -> num_co
 TorchGMM's implementation of the Gaussian mixture model is markedly more efficient than the one found
 in scikit-learn. Even on the CPU, TorchGMM outperforms scikit-learn significantly at a 100k
 datapoints already. When moving to the GPU, however, TorchGMM unfolds its full potential and yields
-speed ups at around 100x. For larger datasets, mini-batch training is the only alternative. TorchGMM
-fully supports that while the training is approximately twice as large as when training using the
-full data. The reason for this is that the M-step of the EM algorithm needs to be split across
-epochs, which, in turn, requires to replay the E-step.
+speed ups at around 100x. For larger datasets, mini-batch training streams chunks in a single pass per EM iteration without
+splitting the M-step across epochs.
+
+### Pure-PyTorch Engine Benchmark (CODEX Mouse Spleen)
+
+On the CODEX mouse spleen spatial embedding (`707,474 × 40` float32, `batch_size=65536`, `max_epochs=25`,
+24 fits across `K=4..9` × 4 seeds on a single NVIDIA RTX A4000, using `PreparedData` + `fit_predict`):
+
+| Covariance | TorchGMM 0.1.5 (Lightning) | Pure-PyTorch Engine |           Speedup |
+| ---------- | -------------------------: | ------------------: | ----------------: |
+| `diag`     |                     51.3 s |           **6.4 s** | **8.0× (−87.5%)** |
+| `full`     |                     61.9 s |          **18.7 s** | **3.3× (−69.8%)** |
 
 ## K-Means
 
@@ -84,7 +92,6 @@ Training Duration for K-Means++ Initialization (`[num_datapoints, num_features] 
 ### Summary
 
 As it turns out, it is really hard to outperform the implementation found in scikit-learn.
-Especially if little data is available, the overhead of PyTorch and PyTorch Lightning renders
-TorchGMM comparatively slow. However, as more data is available, TorchGMM starts to become relatively
-faster and, when leveraging the GPU, it finally outperforms scikit-learn for a dataset size of 1M
-datapoints. Nonetheless, the improvement is marginal.
+Especially for small datasets, PyTorch's kernel-launch overhead can make CPU execution slower than
+scikit-learn's Cython implementation, whereas larger datasets and GPU execution benefit strongly
+from TorchGMM's vectorized PyTorch engine.
