@@ -289,3 +289,12 @@ def test_tied_scoring_matches_direct_residuals(spread):
     actual = log_normal(x, means, factor, "tied")
     expected = log_normal(x, means, factor.expand(2, -1, -1), "full")
     torch.testing.assert_close(actual, expected)
+
+
+def test_log_normal_tied_supports_input_gradients():
+    x = torch.tensor([[2.0]], requires_grad=True)
+    means = torch.tensor([[0.0], [1.0]])
+    log_normal(x, means, torch.tensor([[1.0]]), "tied").sum().backward()
+    # d/dx of -0.5 * ((x - 0)^2 + (x - 1)^2) at x = 2.
+    assert x.grad is not None
+    assert x.grad.item() == pytest.approx(-3.0)

@@ -377,3 +377,29 @@ def test_precision_overflow_disables_expansion(covariance_type):
 
     shape = (1, 1) if covariance_type == "diag" else (1,)
     assert not _can_expand(torch.zeros(1, 1), torch.full(shape, 1e20), covariance_type)
+
+
+def test_overflowing_initial_reference_stays_finite():
+    x = torch.tensor([[1e308], [1e308]], dtype=torch.float64)
+    model = (
+        GaussianMixture(
+            1,
+            init_means=torch.tensor([[1e308]], dtype=torch.float64),
+            max_epochs=0,
+            precision=64,
+            accelerator="cpu",
+            batch_size=1,
+        )
+        .fit(x)
+        .model_
+    )
+    assert torch.isfinite(model.means).all()
+    assert torch.isfinite(model.covariances).all()
+
+
+def test_load_without_attributes_file_warns(tmp_path):
+    estimator = GaussianMixture(1, accelerator="cpu", max_epochs=2).fit(torch.randn(20, 2))
+    estimator.save(tmp_path)
+    (tmp_path / "attributes.json").unlink()
+    with pytest.warns(UserWarning, match="Failed to read fitted attributes"):
+        GaussianMixture.load(tmp_path)

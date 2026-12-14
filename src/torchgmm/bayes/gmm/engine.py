@@ -158,7 +158,9 @@ def _init_gmm_params(
                 counts.add_(torch.bincount(labels, minlength=k))
             collective.all_reduce_sum(sums)
             collective.all_reduce_sum(counts)
-            reference = torch.where(counts[:, None] > 0, (sums / counts.clamp_min(1)[:, None]).to(centers), centers)
+            assigned_means = (sums / counts.clamp_min(1)[:, None]).to(centers)
+            valid = (counts[:, None] > 0) & torch.isfinite(assigned_means)
+            reference = torch.where(valid, assigned_means, centers)
         moments = _Moments(reference, covariance_type)
         for _, _, x in prepared.iter_chunks(chunk_size):
             moments.add_assigned(x, centroid_distances(x, centers).argmin(dim=1))

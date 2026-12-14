@@ -128,6 +128,8 @@ class PreparedData:
         """
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
+        elif device.type == "mps" and device.index is None:
+            device = torch.device("mps", 0)
         if isinstance(data, PreparedData) and data.device == device and data.dtype == dtype:
             return data
         t = as_tensor(data, dtype)
@@ -136,7 +138,8 @@ class PreparedData:
 
         on_device = t.device == device or _can_hold_on_device(n_bytes, device)
         if on_device and t.device != device:
-            tensor = t.to(device=device).contiguous()
+            # ``copy`` guarantees a snapshot even if the transfer resolves to the same storage.
+            tensor = t.to(device=device, copy=copy).contiguous()
         else:
             tensor = t.clone(memory_format=torch.contiguous_format) if copy else t.contiguous()
 

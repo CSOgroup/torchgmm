@@ -4,7 +4,7 @@ from typing import Any, Generic, TypeVar
 from torchgmm.base.nn._protocols import ConfigurableModule
 from torchgmm.base.utils import get_generic_type
 
-from .base import BaseEstimator
+from .base import BaseEstimator, _fitted_annotations
 from .exception import NotFittedError
 
 M = TypeVar("M", bound=ConfigurableModule)  # type: ignore
@@ -31,12 +31,10 @@ class ConfigurableBaseEstimator(BaseEstimator, Generic[M]):
         self.model_.save(path / "model")
 
     def load_attributes(self, path: Path) -> None:
-        # Model-only estimators have no scalar attributes file.
-        if (
-            (path / "attributes.json").exists()
-            or (path / "attributes.pickle").exists()
-            or not (path / "model").is_dir()
-        ):
+        # Estimators without fitted attributes besides the model save no scalar attributes file.
+        model_only = set(_fitted_annotations(type(self))) <= {"model_"}
+        has_attributes = (path / "attributes.json").exists() or (path / "attributes.pickle").exists()
+        if has_attributes or not model_only or not (path / "model").is_dir():
             super().load_attributes(path)
 
         # Then, load the model

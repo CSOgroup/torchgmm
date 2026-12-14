@@ -40,7 +40,7 @@ def jit_log_normal(
         # in whitened coordinates. Direct distances avoid an N x K x D temporary.
         projected_x = (x - means[0]).matmul(precisions_cholesky)
         projected_means = (means - means[0]).matmul(precisions_cholesky)
-        log_prob = torch.cdist(projected_x, projected_means, compute_mode="donot_use_mm_for_euclid_dist").square_()
+        log_prob = torch.cdist(projected_x, projected_means, compute_mode="donot_use_mm_for_euclid_dist").square()
     else:
         log_prob = x.new_empty((x.size(0), means.size(0)))
         for i in range(means.size(0)):
