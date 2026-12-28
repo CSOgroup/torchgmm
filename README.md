@@ -24,9 +24,9 @@ enables training on large datasets via single-pass mini-batch EM. See the
 - Support for CPU, GPU, MPS, and distributed multi-GPU / multi-node training directly in PyTorch
 - Single-pass mini-batch EM and K-Means for large datasets
 - Well-structured implementation of models
-  - High-level `Estimator` API allows for easy usage such that models feel and behave like in
-    scikit-learn
-  - Low-level PyTorch `Module` manages the model parameters
+    - High-level `Estimator` API allows for easy usage such that models feel and behave like in
+      scikit-learn
+    - Low-level PyTorch `Module` manages the model parameters
 
 ## Getting started
 
